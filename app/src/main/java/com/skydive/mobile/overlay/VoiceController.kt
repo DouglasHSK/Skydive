@@ -349,6 +349,15 @@ class VoiceController(
         }
     }
 
+    fun stopSpeaking() {
+        mainHandler.post {
+            runCatching { tts?.stop() }
+            if (isTtsSpeaking) {
+                resumeAfterTts()
+            }
+        }
+    }
+
     fun release() {
         mainHandler.post {
             stopSessionInternal(autoClosed = false)

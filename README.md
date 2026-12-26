@@ -37,7 +37,7 @@
 ## 📦 Download & Install / 下載與安裝
 
 - **最新預編譯 Release APK（已 R8 最佳化並通過 APK v2 簽章驗證，2.4 MB）**：
-  - [`dist/SkydiveMobile-v1.2.0.apk`](dist/SkydiveMobile-v1.2.0.apk)
+  - [`dist/SkydiveMobile-v1.3.0.apk`](dist/SkydiveMobile-v1.3.0.apk)
 - **系統需求**：Android 11+（API 30 以上）
 
 ### 1. 設定 API Key
@@ -119,6 +119,7 @@ gradle assembleRelease
 
 ## 📋 Changelog / 版本紀錄
 
+- **v1.3.0** — 支援滑走系統通知列即自動停止 Skydive、清除標註並關閉懸浮列；懸浮列新增一鍵切換 **TTS 語音回覆圖示（`🔊` / `🔇`）**，關閉時立即靜音。
 - **v1.2.0** — 麥克風升級為持續待機模式，任務執行期間暫停倒數、完成後依可設定秒數（5–120 秒或手動關閉）無語音輸入自動關閉，懸浮列顯示即時倒數（`● 14s`）與 TTS 防回音。
 - **v1.1.0** — 新增 AI Model Token 用量與費用追蹤（支援 DeepSeek 高峰/離峰半價與 Cache Hit 優惠、USD + HKD 雙幣顯示、各模型明細、懸浮列即時用量條與自訂費率），以及首頁一鍵跳轉 App 資訊解鎖受限制設定。
 - **v1.0.0** — 初版發布：OpenAI Skydive 風格懸浮列、Android 11+ 螢幕截圖與 UI Tree 雙感知、Act / Guide 雙模式、游標動畫與畫面標註、安全審核與多 Provider（預設 DeepSeek V4.1 Flash Vision）。

@@ -53,6 +53,7 @@ class SkydiveOverlayService : Service() {
     private lateinit var usageMeterText: TextView
     private lateinit var modeBadge: TextView
     private lateinit var micButton: TextView
+    private lateinit var ttsButton: TextView
     private lateinit var stopButton: TextView
     private lateinit var clearButton: TextView
     private lateinit var expandButton: TextView
@@ -126,7 +127,11 @@ class SkydiveOverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_SERVICE -> {
+                voiceController.stopListening()
+                voiceController.stopSpeaking()
                 SkydiveApp.instance.agentEngine.stop()
+                SkydiveApp.instance.agentEngine.clearAnnotations()
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -220,6 +225,16 @@ class SkydiveOverlayService : Service() {
             }
         }
         topBar.addView(micButton, chipLp())
+
+        ttsButton = createChip("🔇", "#1E293B", "#94A3B8") {
+            val store = SkydiveApp.instance.settingsStore
+            val nextSpeak = !store.settings.value.speakReplies
+            store.update { it.copy(speakReplies = nextSpeak) }
+            if (!nextSpeak) {
+                voiceController.stopSpeaking()
+            }
+        }
+        topBar.addView(ttsButton, chipLp())
 
         clearButton = createChip("Clear", "#1E293B", "#FDE68A") {
             SkydiveApp.instance.agentEngine.clearAnnotations()
@@ -445,6 +460,16 @@ class SkydiveOverlayService : Service() {
                     modeBadge.background = roundedDrawable("#12304A", "#38BDF8", 12f)
                     modeBadge.setTextColor(Color.parseColor("#7DD3FC"))
                 }
+
+                if (settings.speakReplies) {
+                    ttsButton.text = "🔊"
+                    ttsButton.background = roundedDrawable("#0E3A4A", "#38BDF8", 12f)
+                    ttsButton.setTextColor(Color.parseColor("#7DD3FC"))
+                } else {
+                    ttsButton.text = "🔇"
+                    ttsButton.background = roundedDrawable("#1E293B", "#334155", 12f)
+                    ttsButton.setTextColor(Color.parseColor("#94A3B8"))
+                }
             }
         }
 
@@ -527,12 +552,12 @@ class SkydiveOverlayService : Service() {
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             background = roundedDrawable(bgHex, "#334155", 12f)
-            setPadding(dpInt(9), dpInt(5), dpInt(9), dpInt(5))
+            setPadding(dpInt(8), dpInt(5), dpInt(8), dpInt(5))
             setOnClickListener { onClick() }
         }
     }
 
-    private fun chipLp(endMargin: Int = 6) = LinearLayout.LayoutParams(
+    private fun chipLp(endMargin: Int = 5) = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.WRAP_CONTENT,
         LinearLayout.LayoutParams.WRAP_CONTENT
     ).apply {
@@ -580,16 +605,24 @@ class SkydiveOverlayService : Service() {
             this,
             1,
             Intent(this, SkydiveOverlayService::class.java).setAction(ACTION_STOP_SERVICE),
-            PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val dismissStopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, SkydiveOverlayService::class.java).setAction(ACTION_STOP_SERVICE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Skydive Mobile Active")
-            .setContentText("Floating assistant ready — tap Stop or Volume Down anytime")
+            .setContentText("滑走此通知即自動停止 Skydive 並關閉懸浮列")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setOngoing(true)
+            .setOngoing(false)
+            .setAutoCancel(false)
             .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_media_pause, "Hide Bar", stopIntent)
+            .setDeleteIntent(dismissStopIntent)
+            .addAction(android.R.drawable.ic_media_pause, "關閉懸浮列", stopIntent)
             .build()
     }
 
