@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Skydive Mobile</string>
+    <string name="accessibility_service_label">Skydive Mobile Agent</string>
+    <string name="accessibility_service_description">Allows Skydive Mobile to see your screen, inspect UI controls, and perform tap, swipe, and typing gestures when you start a session. Press Volume Down or tap Stop anytime to take over immediately.</string>
+</resources>

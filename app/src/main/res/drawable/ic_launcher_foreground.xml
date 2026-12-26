@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer radar ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#38BDF8" />
+    <!-- Dynamic skydive swoop / cursor chevron -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M43,35 L73,53 L57,57 L64,73 L56,76 L49,60 L38,67 Z" />
+    <!-- Accent sparkle dot -->
+    <path
+        android:fillColor="#A7F3D0"
+        android:pathData="M74,32 A4,4 0 1,0 74,40 A4,4 0 1,0 74,32 Z" />
+</vector>
