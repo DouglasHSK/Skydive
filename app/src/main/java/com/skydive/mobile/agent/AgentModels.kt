@@ -48,7 +48,8 @@ data class OverlayAnnotation(
     val x2Norm: Int = xNorm,
     val y2Norm: Int = yNorm,
     val label: String = "",
-    val colorHex: String = "#38BDF8"
+    val colorHex: String = "#38BDF8",
+    val stepBadge: Int? = null
 )
 
 enum class ActionType(val wireName: String) {
@@ -77,7 +78,7 @@ enum class ActionType(val wireName: String) {
                 "drag" -> SWIPE
                 "launch_app", "launch" -> OPEN_APP
                 "guide", "highlight", "point", "draw" -> ANNOTATE
-                "finish", "complete" -> DONE
+                "finish", "complete", "answer" -> DONE
                 "sleep", "pause" -> WAIT
                 else -> DONE
             }
@@ -102,6 +103,14 @@ data class AgentAction(
     val message: String = "",
     val requiresConfirmation: Boolean = false,
     val riskReason: String? = null
+)
+
+data class AgentTurnPlan(
+    val status: String,
+    val actions: List<AgentAction>,
+    val annotations: List<OverlayAnnotation>,
+    val thought: String,
+    val message: String
 )
 
 enum class AgentPhase {
@@ -139,7 +148,8 @@ data class StepLogEntry(
 data class AgentUiState(
     val phase: AgentPhase = AgentPhase.IDLE,
     val currentGoal: String = "",
-    val statusLine: String = "Ready — tap mic or type a task",
+    val statusLine: String = "Ready — 點一下圓球說話，長按語音打字",
+    val attachedAppName: String = "",
     val stepCount: Int = 0,
     val maxSteps: Int = 20,
     val pendingApproval: PendingApproval? = null,

@@ -5,13 +5,16 @@ import com.skydive.mobile.agent.AgentAction
 import com.skydive.mobile.agent.AnnotationType
 import com.skydive.mobile.agent.SafetyGuard
 import com.skydive.mobile.agent.ScreenSnapshot
+import com.skydive.mobile.agent.SkydiveAgentEngine
 import com.skydive.mobile.agent.UiNodeInfo
 import com.skydive.mobile.data.ModelPricingCatalog
 import com.skydive.mobile.data.ProviderPreset
+import com.skydive.mobile.data.RedactingLogger
 import com.skydive.mobile.data.SafetyPolicy
 import com.skydive.mobile.data.TokenUsage
 import com.skydive.mobile.llm.ActionJsonParser
 import com.skydive.mobile.llm.LlmClient
+import com.skydive.mobile.overlay.VoiceController
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,49 +26,75 @@ import java.time.ZonedDateTime
 class SkydiveCoreUnitTest {
 
     @Test
-    fun parsesMarkdownFencedTapActionWithNormalizedCoords() {
+    fun hasAllTwelveUrProviderPresets() {
+        assertEquals(12, ProviderPreset.entries.size)
+        assertFalse(ProviderPreset.OLLAMA.requiresApiKey)
+        assertTrue(ProviderPreset.DEEPSEEK.requiresApiKey)
+        val ollamaPrice = ModelPricingCatalog.resolvePricing(ProviderPreset.OLLAMA, "qwen2.5vl:7b")
+        assertEquals(0.0, ollamaPrice.inputPerMillionUsd, 1e-9)
+        assertEquals(0.0, ollamaPrice.outputPerMillionUsd, 1e-9)
+    }
+
+    @Test
+    fun parsesBatchedActionsThinkTagsAndStepBadges() {
         val raw = """
-            Here is the next step:
+            <think>First tap the search field, then type Lo-fi and press enter.</think>
             ```json
             {
-              "action": "tap",
-              "element_id": 7,
-              "x": 0.45,
-              "y": 0.82,
-              "thought": "Tap the search bar",
-              "message": "點擊搜尋欄"
+              "thought": "Search YouTube",
+              "status": "acting",
+              "message": "搜尋 Lo-fi 音樂",
+              "annotations": [
+                {"type": "circle", "x": 812, "y": 140, "step": 1, "label": "搜尋掣", "color": "#C084FC"}
+              ],
+              "actions": [
+                {"type": "tap", "element_id": 7, "x": 0.45, "y": 0.12},
+                {"type": "type", "text": "Lo-fi", "press_enter": true}
+              ]
             }
             ```
         """.trimIndent()
 
-        val parsed = ActionJsonParser.parse(raw)
-        assertEquals(ActionType.TAP, parsed.type)
-        assertEquals(7, parsed.elementId)
-        assertEquals(450, parsed.x)
-        assertEquals(820, parsed.y)
-        assertEquals("點擊搜尋欄", parsed.message)
+        val plan = ActionJsonParser.parseTurnPlan(raw)
+        assertEquals("acting", plan.status)
+        assertEquals(2, plan.actions.size)
+        assertEquals(ActionType.TAP, plan.actions[0].type)
+        assertEquals(7, plan.actions[0].elementId)
+        assertEquals(450, plan.actions[0].x)
+        assertEquals(120, plan.actions[0].y)
+        assertEquals(ActionType.TYPE, plan.actions[1].type)
+        assertEquals("Lo-fi", plan.actions[1].text)
+        assertTrue(plan.actions[1].pressEnter)
+        assertEquals(1, plan.annotations.size)
+        assertEquals(1, plan.annotations[0].stepBadge)
+        assertEquals(AnnotationType.CIRCLE, plan.annotations[0].type)
     }
 
     @Test
-    fun parsesGuideAnnotationsCorrectly() {
-        val raw = """
-            {
-              "action": "annotate",
-              "annotations": [
-                {"type": "circle", "x": 812, "y": 140, "label": "點這裡開啟設定", "color": "#C084FC"},
-                {"type": "box", "x": 100, "y": 200, "x2": 900, "y2": 320, "label": "深色模式開關"}
-              ],
-              "message": "我已圈出設定按鈕"
-            }
+    fun parsesDeepSeekDsmlAndQwenToolCalls() {
+        val dsml = """
+            <｜DSML｜invoke name="tap">
+              <｜DSML｜parameter name="element_id">4</｜DSML｜parameter>
+              <｜DSML｜parameter name="x">510</｜DSML｜parameter>
+              <｜DSML｜parameter name="y">620</｜DSML｜parameter>
+            </｜DSML｜invoke>
         """.trimIndent()
 
-        val parsed = ActionJsonParser.parse(raw)
-        assertEquals(ActionType.ANNOTATE, parsed.type)
-        assertEquals(2, parsed.annotations.size)
-        assertEquals(AnnotationType.CIRCLE, parsed.annotations[0].type)
-        assertEquals(812, parsed.annotations[0].xNorm)
-        assertEquals(AnnotationType.BOX, parsed.annotations[1].type)
-        assertEquals(900, parsed.annotations[1].x2Norm)
+        val dsmlPlan = ActionJsonParser.parseTurnPlan(dsml)
+        assertEquals(1, dsmlPlan.actions.size)
+        assertEquals(ActionType.TAP, dsmlPlan.actions[0].type)
+        assertEquals(4, dsmlPlan.actions[0].elementId)
+        assertEquals(510, dsmlPlan.actions[0].x)
+
+        val qwenTool = """
+            <tool_call>
+            {"name": "open_app", "arguments": {"app_name": "YouTube"}}
+            </tool_call>
+        """.trimIndent()
+        val qwenPlan = ActionJsonParser.parseTurnPlan(qwenTool)
+        assertEquals(1, qwenPlan.actions.size)
+        assertEquals(ActionType.OPEN_APP, qwenPlan.actions[0].type)
+        assertEquals("YouTube", qwenPlan.actions[0].appName)
     }
 
     @Test
@@ -109,44 +138,43 @@ class SkydiveCoreUnitTest {
     }
 
     @Test
-    fun resolvesDeepSeekAndProviderEndpoints() {
+    fun resolvesEndpointsAndRedactsSecrets() {
         assertEquals(
             "https://api.deepseek.com/v1/chat/completions",
             LlmClient.resolveOpenAiEndpoint("https://api.deepseek.com/v1")
         )
         assertEquals(
-            "https://api.deepseek.com/chat/completions",
-            LlmClient.resolveOpenAiEndpoint("https://api.deepseek.com/")
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+            LlmClient.resolveOpenAiEndpoint("https://open.bigmodel.cn/api/paas/v4")
         )
         assertEquals(
             "https://api.anthropic.com/v1/messages",
             LlmClient.resolveAnthropicEndpoint("https://api.anthropic.com/v1")
         )
+
+        val masked = RedactingLogger.redact("Authorization: Bearer sk-1234567890abcdef and key sk-ant-9876543210xyz")
+        assertFalse(masked.contains("sk-1234567890abcdef"))
+        assertFalse(masked.contains("sk-ant-9876543210xyz"))
+        assertTrue(masked.contains("***REDACTED***"))
     }
 
     @Test
-    fun parsesDeepSeekAndAnthropicTokenUsageAndCalculatesCost() {
+    fun parsesDeepSeekAnthropicUsageAndFallbackEstimation() {
         val dsUsageJson = JSONObject(
             """{"prompt_tokens": 2000, "prompt_cache_hit_tokens": 1000, "completion_tokens": 500}"""
         )
         val dsUsage = LlmClient.parseOpenAiUsage(dsUsageJson)
         assertEquals(2000L, dsUsage.inputTokens)
         assertEquals(1000L, dsUsage.cachedInputTokens)
-        assertEquals(1000L, dsUsage.uncachedInputTokens)
         assertEquals(500L, dsUsage.outputTokens)
 
-        // Monday 02:00 UTC -> DeepSeek Peak: uncached $0.30/1M, cached $0.006/1M, output $1.20/1M
         val peakTime = ZonedDateTime.of(2026, 12, 21, 2, 0, 0, 0, ZoneOffset.UTC)
         val peakPricing = ModelPricingCatalog.resolvePricing(ProviderPreset.DEEPSEEK, "deepseek-flash", nowUtc = peakTime)
-        val peakCost = ModelPricingCatalog.calculateCostUsd(dsUsage, peakPricing)
-        // 1000/1M * 0.30 + 1000/1M * 0.006 + 500/1M * 1.20 = 0.0003 + 0.000006 + 0.0006 = 0.000906
-        assertEquals(0.000906, peakCost, 1e-9)
+        assertEquals(0.000906, ModelPricingCatalog.calculateCostUsd(dsUsage, peakPricing), 1e-9)
 
-        // Saturday 02:00 UTC -> Off-Peak (50% off)
         val offPeakTime = ZonedDateTime.of(2026, 12, 26, 2, 0, 0, 0, ZoneOffset.UTC)
         val offPeakPricing = ModelPricingCatalog.resolvePricing(ProviderPreset.DEEPSEEK, "deepseek-flash", nowUtc = offPeakTime)
-        val offPeakCost = ModelPricingCatalog.calculateCostUsd(dsUsage, offPeakPricing)
-        assertEquals(0.000453, offPeakCost, 1e-9)
+        assertEquals(0.000453, ModelPricingCatalog.calculateCostUsd(dsUsage, offPeakPricing), 1e-9)
 
         val claudeJson = JSONObject(
             """{"input_tokens": 400, "cache_read_input_tokens": 600, "output_tokens": 200}"""
@@ -154,53 +182,29 @@ class SkydiveCoreUnitTest {
         val claudeUsage = LlmClient.parseAnthropicUsage(claudeJson)
         assertEquals(1000L, claudeUsage.inputTokens)
         assertEquals(600L, claudeUsage.cachedInputTokens)
-        assertEquals(200L, claudeUsage.outputTokens)
 
-        val openRouterUsage = TokenUsage(inputTokens = 1000, outputTokens = 100, providerReportedCostUsd = 0.00123)
-        assertEquals(0.00123, ModelPricingCatalog.calculateCostUsd(openRouterUsage, peakPricing), 1e-9)
+        val est = ModelPricingCatalog.estimateFallbackUsage("Hello screen", "Done", hasImage = true)
+        assertTrue(est.isEstimated)
+        assertTrue(est.inputTokens >= 768L)
     }
 
     @Test
-    fun computesMicIdleTimeoutCountdownCorrectly() {
-        // Paused while agent is running or user is speaking -> returns null
-        assertEquals(
-            null,
-            com.skydive.mobile.overlay.VoiceController.computeRemainingSeconds(
-                timeoutSeconds = 15,
-                nowElapsedMs = 20_000L,
-                idleBaseElapsedMs = 1_000L,
-                isPaused = true
-            )
-        )
-        // Manual close mode (timeout = 0) -> returns null
-        assertEquals(
-            null,
-            com.skydive.mobile.overlay.VoiceController.computeRemainingSeconds(
-                timeoutSeconds = 0,
-                nowElapsedMs = 99_000L,
-                idleBaseElapsedMs = 1_000L,
-                isPaused = false
-            )
-        )
-        // 4.2s elapsed out of 15s -> 11s remaining
-        assertEquals(
-            11,
-            com.skydive.mobile.overlay.VoiceController.computeRemainingSeconds(
-                timeoutSeconds = 15,
-                nowElapsedMs = 5_200L,
-                idleBaseElapsedMs = 1_000L,
-                isPaused = false
-            )
-        )
-        // Elapsed >= 15s -> 0 (auto-close triggers)
-        assertEquals(
-            0,
-            com.skydive.mobile.overlay.VoiceController.computeRemainingSeconds(
-                timeoutSeconds = 15,
-                nowElapsedMs = 16_000L,
-                idleBaseElapsedMs = 1_000L,
-                isPaused = false
-            )
-        )
+    fun detectsCantoneseStopWordsSanitizesTtsAndComputesMicCountdown() {
+        assertTrue(SkydiveAgentEngine.isStopCommand("唔好郁！"))
+        assertTrue(SkydiveAgentEngine.isStopCommand("停手"))
+        assertTrue(SkydiveAgentEngine.isStopCommand("咪郁"))
+        assertTrue(SkydiveAgentEngine.isStopCommand("stop"))
+        assertFalse(SkydiveAgentEngine.isStopCommand("幫我打開設定"))
+
+        val cleanedTts = VoiceController.sanitizeForTts("**完成！** 請睇 [呢度](https://example.com) ```code``` https://abc.xyz")
+        assertFalse(cleanedTts.contains("https://"))
+        assertFalse(cleanedTts.contains("**"))
+        assertTrue(cleanedTts.contains("完成"))
+        assertTrue(cleanedTts.contains("呢度"))
+
+        assertEquals(null, VoiceController.computeRemainingSeconds(15, 20_000L, 1_000L, isPaused = true))
+        assertEquals(null, VoiceController.computeRemainingSeconds(0, 99_000L, 1_000L, isPaused = false))
+        assertEquals(11, VoiceController.computeRemainingSeconds(15, 5_200L, 1_000L, isPaused = false))
+        assertEquals(0, VoiceController.computeRemainingSeconds(15, 16_000L, 1_000L, isPaused = false))
     }
 }

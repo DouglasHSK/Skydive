@@ -1,13 +1,16 @@
 package com.skydive.mobile.llm
 
-import com.skydive.mobile.agent.AgentAction
+import com.skydive.mobile.agent.AgentTurnPlan
 import com.skydive.mobile.agent.ScreenSnapshot
 import com.skydive.mobile.data.ApiProtocol
+import com.skydive.mobile.data.ModelPricingCatalog
 import com.skydive.mobile.data.OperatingMode
 import com.skydive.mobile.data.PerceptionMode
 import com.skydive.mobile.data.ProviderPreset
+import com.skydive.mobile.data.RedactingLogger
 import com.skydive.mobile.data.SkydiveSettings
 import com.skydive.mobile.data.TokenUsage
+import com.skydive.mobile.data.TyplessStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -31,11 +34,18 @@ class LlmClient {
 
     data class RawLlmResult(
         val content: String,
-        val usage: TokenUsage
+        val usage: TokenUsage,
+        val finishReason: String = ""
     )
 
-    data class LlmActionResponse(
-        val action: AgentAction,
+    data class LlmTurnResponse(
+        val plan: AgentTurnPlan,
+        val usage: TokenUsage,
+        val usedTextOnlyFallback: Boolean = false
+    )
+
+    data class TyplessPolishResponse(
+        val polishedText: String,
         val usage: TokenUsage
     )
 
@@ -46,57 +56,140 @@ class LlmClient {
         val usage: TokenUsage = TokenUsage()
     )
 
-    suspend fun requestNextAction(
+    suspend fun requestNextTurn(
         settings: SkydiveSettings,
         goal: String,
         historyLines: List<String>,
         snapshot: ScreenSnapshot,
         steeringNote: String? = null
-    ): LlmActionResponse = withContext(Dispatchers.IO) {
+    ): LlmTurnResponse = withContext(Dispatchers.IO) {
         val systemPrompt = buildSystemPrompt(settings)
         val userText = buildUserPrompt(goal, historyLines, snapshot, steeringNote, settings.operatingMode)
-        val includeImage = settings.perceptionMode == PerceptionMode.VISION_AND_TREE &&
+        val wantsImage = settings.perceptionMode == PerceptionMode.VISION_AND_TREE &&
             !snapshot.screenshotBase64.isNullOrBlank()
 
-        val rawResult = when (settings.protocol) {
-            ApiProtocol.OPENAI_COMPAT -> callOpenAiCompatible(
+        var usedFallback = false
+        var rawResult = try {
+            invokeModel(
                 settings = settings,
                 systemPrompt = systemPrompt,
                 userText = userText,
-                imageBase64 = if (includeImage) snapshot.screenshotBase64 else null
+                imageBase64 = if (wantsImage) snapshot.screenshotBase64 else null,
+                maxTokensOverride = settings.maxTokens
             )
-            ApiProtocol.ANTHROPIC -> callAnthropic(
+        } catch (e: IOException) {
+            // Vision Auto-Fallback (FR-02): if model rejects image input, seamlessly retry in UI Tree Only mode
+            if (wantsImage && isVisionRejectionError(e.message.orEmpty())) {
+                usedFallback = true
+                RedactingLogger.log("LLM", "Vision rejected by model; falling back to UI Tree Only")
+                invokeModel(
+                    settings = settings,
+                    systemPrompt = systemPrompt,
+                    userText = userText,
+                    imageBase64 = null,
+                    maxTokensOverride = settings.maxTokens
+                )
+            } else {
+                throw e
+            }
+        }
+
+        // Auto-retry once with higher max_tokens if truncated (finish_reason == "length")
+        if (rawResult.finishReason.equals("length", ignoreCase = true) &&
+            ActionJsonParser.extractJsonObject(rawResult.content) == null
+        ) {
+            val bumped = (settings.maxTokens * 2).coerceAtMost(8192)
+            RedactingLogger.log("LLM", "Output truncated (length); retrying with max_tokens=$bumped")
+            rawResult = invokeModel(
                 settings = settings,
                 systemPrompt = systemPrompt,
                 userText = userText,
-                imageBase64 = if (includeImage) snapshot.screenshotBase64 else null
+                imageBase64 = if (wantsImage && !usedFallback) snapshot.screenshotBase64 else null,
+                maxTokensOverride = bumped
             )
         }
 
-        LlmActionResponse(
-            action = ActionJsonParser.parse(rawResult.content),
-            usage = rawResult.usage
+        val finalUsage = if (rawResult.usage.totalTokens > 0L) {
+            rawResult.usage
+        } else {
+            ModelPricingCatalog.estimateFallbackUsage(
+                promptText = systemPrompt + userText,
+                replyText = rawResult.content,
+                hasImage = wantsImage && !usedFallback
+            )
+        }
+
+        LlmTurnResponse(
+            plan = ActionJsonParser.parseTurnPlan(rawResult.content),
+            usage = finalUsage,
+            usedTextOnlyFallback = usedFallback
         )
+    }
+
+    /**
+     * Typless AI Voice Polishing call (UR FR-07):
+     * Removes filler words, fixes mid-sentence self-corrections, applies tone & custom dictionary.
+     */
+    suspend fun polishTyplessText(
+        settings: SkydiveSettings,
+        rawTranscript: String,
+        targetAppPackage: String
+    ): TyplessPolishResponse = withContext(Dispatchers.IO) {
+        val stylePrompt = when (settings.typlessStyle) {
+            TyplessStyle.AUTO -> "Adapt tone naturally to the target Android app ($targetAppPackage): casual/concise for chat apps (WhatsApp/Telegram/WeChat), polite/structured for email/docs. Keep Hong Kong Traditional Chinese if input is Cantonese/Chinese, or English if input is English."
+            TyplessStyle.TRADITIONAL_WRITTEN -> "Rewrite into crisp, natural Hong Kong Traditional Chinese written prose (繁體中文書面語)."
+            TyplessStyle.CANTONESE_NATURAL -> "Keep natural Hong Kong Cantonese phrasing (自然港式粵語), only removing stutters/fillers and adding clean punctuation."
+            TyplessStyle.ENGLISH_POLISH -> "Translate and polish into idiomatic, natural English suitable for sending directly."
+        }
+
+        val dictBlock = if (settings.typlessCustomDictionary.isNotBlank()) {
+            "\nPersonal dictionary (preserve exact spelling/capitalization when relevant): ${settings.typlessCustomDictionary.trim()}"
+        } else {
+            ""
+        }
+
+        val systemPrompt = """
+        You are Typless, an ultra-fast voice dictation polisher.
+        Clean up the user's raw speech transcript so it can be pasted directly into their active Android app:
+        1. Remove spoken fillers & stutters ("呃", "嗯", "即係", "咁呢", "其實呢", "um", "uh", "like").
+        2. Apply self-corrections cleanly (e.g. "聽日三點，唔係，改做後日四點" -> "後日四點").
+        3. Add appropriate punctuation and line breaks/bullets only when clearly helpful.
+        4. $stylePrompt$dictBlock
+        5. Output ONLY the final ready-to-send text. No explanations, no quotes, no preamble.
+        """.trimIndent()
+
+        val raw = invokeModel(
+            settings = settings,
+            systemPrompt = systemPrompt,
+            userText = rawTranscript,
+            imageBase64 = null,
+            maxTokensOverride = 1024
+        )
+        val usage = if (raw.usage.totalTokens > 0L) {
+            raw.usage
+        } else {
+            ModelPricingCatalog.estimateFallbackUsage(systemPrompt + rawTranscript, raw.content, false)
+        }
+        val polished = raw.content
+            .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+            .trim()
+            .removeSurrounding("\"")
+            .ifBlank { rawTranscript }
+
+        TyplessPolishResponse(polishedText = polished, usage = usage)
     }
 
     suspend fun testConnection(settings: SkydiveSettings): ConnectionTestResult =
         withContext(Dispatchers.IO) {
             val start = System.currentTimeMillis()
             try {
-                val res = when (settings.protocol) {
-                    ApiProtocol.OPENAI_COMPAT -> callOpenAiCompatible(
-                        settings = settings,
-                        systemPrompt = "Reply with a short 3-word greeting.",
-                        userText = "Ping from Skydive Mobile.",
-                        imageBase64 = null
-                    )
-                    ApiProtocol.ANTHROPIC -> callAnthropic(
-                        settings = settings,
-                        systemPrompt = "Reply with a short 3-word greeting.",
-                        userText = "Ping from Skydive Mobile.",
-                        imageBase64 = null
-                    )
-                }
+                val res = invokeModel(
+                    settings = settings,
+                    systemPrompt = "Reply with a short 3-word greeting.",
+                    userText = "Ping from Skydive Mobile.",
+                    imageBase64 = null,
+                    maxTokensOverride = 128
+                )
                 val elapsed = System.currentTimeMillis() - start
                 ConnectionTestResult(
                     success = true,
@@ -109,16 +202,42 @@ class LlmClient {
                 ConnectionTestResult(
                     success = false,
                     latencyMs = elapsed,
-                    detail = e.message ?: e.javaClass.simpleName
+                    detail = RedactingLogger.redact(e.message ?: e.javaClass.simpleName)
                 )
             }
         }
+
+    private fun invokeModel(
+        settings: SkydiveSettings,
+        systemPrompt: String,
+        userText: String,
+        imageBase64: String?,
+        maxTokensOverride: Int
+    ): RawLlmResult {
+        return when (settings.protocol) {
+            ApiProtocol.OPENAI_COMPAT -> callOpenAiCompatible(
+                settings = settings,
+                systemPrompt = systemPrompt,
+                userText = userText,
+                imageBase64 = imageBase64,
+                maxTokens = maxTokensOverride
+            )
+            ApiProtocol.ANTHROPIC -> callAnthropic(
+                settings = settings,
+                systemPrompt = systemPrompt,
+                userText = userText,
+                imageBase64 = imageBase64,
+                maxTokens = maxTokensOverride
+            )
+        }
+    }
 
     private fun callOpenAiCompatible(
         settings: SkydiveSettings,
         systemPrompt: String,
         userText: String,
-        imageBase64: String?
+        imageBase64: String?,
+        maxTokens: Int
     ): RawLlmResult {
         val endpoint = resolveOpenAiEndpoint(settings.baseUrl)
         val messages = JSONArray()
@@ -148,7 +267,15 @@ class LlmClient {
             .put("model", settings.model.trim())
             .put("messages", messages)
             .put("temperature", 0.2)
-            .put("max_tokens", 1024)
+            .put("max_tokens", maxTokens)
+
+        // DeepSeek ultra-fast non-thinking mode (UR FR-02: 5-10x faster, saves reasoning tokens)
+        if (settings.provider == ProviderPreset.DEEPSEEK &&
+            settings.disableThinking &&
+            !settings.model.contains("reasoner", ignoreCase = true)
+        ) {
+            payload.put("thinking", JSONObject().put("type", "disabled"))
+        }
 
         val reqBuilder = Request.Builder()
             .url(endpoint)
@@ -173,7 +300,9 @@ class LlmClient {
             val choices = root.optJSONArray("choices")
                 ?: throw IOException("Missing choices in response")
             if (choices.length() == 0) throw IOException("Empty choices array")
-            val message = choices.getJSONObject(0).optJSONObject("message")
+            val choice0 = choices.getJSONObject(0)
+            val finishReason = choice0.optString("finish_reason", "")
+            val message = choice0.optJSONObject("message")
                 ?: throw IOException("Missing message in choice")
             val content = message.opt("content")
             val text = when (content) {
@@ -188,7 +317,7 @@ class LlmClient {
                 }
                 else -> message.optString("content", "")
             }
-            return RawLlmResult(text, usage)
+            return RawLlmResult(text, usage, finishReason)
         }
     }
 
@@ -196,7 +325,8 @@ class LlmClient {
         settings: SkydiveSettings,
         systemPrompt: String,
         userText: String,
-        imageBase64: String?
+        imageBase64: String?,
+        maxTokens: Int
     ): RawLlmResult {
         val endpoint = resolveAnthropicEndpoint(settings.baseUrl)
         val contentParts = JSONArray()
@@ -223,7 +353,7 @@ class LlmClient {
 
         val payload = JSONObject()
             .put("model", settings.model.trim())
-            .put("max_tokens", 1024)
+            .put("max_tokens", maxTokens)
             .put("system", systemPrompt)
             .put("messages", messages)
 
@@ -242,6 +372,7 @@ class LlmClient {
             }
             val root = JSONObject(bodyStr)
             val usage = parseAnthropicUsage(root.optJSONObject("usage"))
+            val stopReason = root.optString("stop_reason", "")
             val contentArray = root.optJSONArray("content")
                 ?: throw IOException("Missing content in Anthropic response")
             val text = buildString {
@@ -252,8 +383,18 @@ class LlmClient {
                     }
                 }
             }
-            return RawLlmResult(text, usage)
+            return RawLlmResult(text, usage, if (stopReason == "max_tokens") "length" else stopReason)
         }
+    }
+
+    private fun isVisionRejectionError(err: String): Boolean {
+        val lower = err.lowercase()
+        return lower.contains("image") ||
+            lower.contains("vision") ||
+            lower.contains("multimodal") ||
+            lower.contains("image_url") ||
+            lower.contains("not support") ||
+            lower.contains("invalid content type")
     }
 
     private fun extractErrorMessage(body: String): String {
@@ -275,7 +416,7 @@ class LlmClient {
             val clean = baseUrl.trim().trimEnd('/')
             return when {
                 clean.endsWith("/chat/completions") -> clean
-                clean.endsWith("/v1") || clean.endsWith("/openai") -> "$clean/chat/completions"
+                clean.endsWith("/v1") || clean.endsWith("/v4") || clean.endsWith("/openai") -> "$clean/chat/completions"
                 else -> "$clean/chat/completions"
             }
         }
@@ -325,19 +466,25 @@ class LlmClient {
     }
 
     private fun buildSystemPrompt(settings: SkydiveSettings): String {
-        val modeBlock = if (settings.operatingMode == OperatingMode.GUIDE) {
-            """
-            CURRENT MODE: GUIDE ONLY (Teaching / Annotation Mode).
-            DO NOT click, type, swipe, or mutate the device.
-            ALWAYS respond with `"action": "annotate"` (or `"action": "done"` when finished) and include clear `"annotations"` (circle, box, pointer, note) showing the user exactly where to tap or what to do on screen, with a short friendly `"message"`.
+        val modeBlock = when (settings.operatingMode) {
+            OperatingMode.GUIDE -> """
+                CURRENT MODE: GUIDE ONLY (Glass Annotation Teaching Mode).
+                DO NOT click, type, swipe, or mutate the device. Always keep "actions": [].
+                Return "status": "guide" with clear "annotations" (circle, box, pointer, note with optional "step": 1, 2...) showing the user exactly where to tap, plus a concise friendly "message".
             """.trimIndent()
-        } else {
-            """
-            CURRENT MODE: ACT (Real-time Android Control Mode).
-            Operate the Android phone directly step by step to accomplish the user's goal quickly and accurately.
-            Prefer referencing `"element_id"` from the UI Tree when available, and also provide normalized `(x, y)` coordinates in `0..1000` (top-left `0,0`, bottom-right `1000,1000`).
-            Set `"requires_confirmation": true` and `"risk_reason"` BEFORE sending messages, deleting data, paying/purchasing, changing security settings, or submitting irreversible forms.
-            You may also use `"action": "annotate"` whenever the user explicitly asks you to point out or teach something instead of tapping.
+
+            OperatingMode.ASK -> """
+                CURRENT MODE: ASK (Screen Q&A Mode).
+                DO NOT touch or operate the phone. Keep "actions": [].
+                Read the screen and UI elements carefully, and directly answer the user's question in "message" with "status": "done". You may optionally add "annotations" to highlight what you refer to.
+            """.trimIndent()
+
+            OperatingMode.ACT -> """
+                CURRENT MODE: ACT (Fast Real-Time Android Control Mode).
+                Operate Android directly. You may output 1 to 3 deterministic sequential actions in "actions" (e.g. tap input box + type text with press_enter=true) when they belong on the same screen, or 1 action when waiting for a screen transition.
+                Prefer referencing "element_id" from the UI Tree AND provide normalized (x, y) in 0..1000.
+                Set "requires_confirmation": true and "risk_reason" BEFORE sending messages, deleting data, paying/purchasing, or granting sensitive permissions.
+                Never mark "status": "done" on the same turn you call "open_app" unless opening the app itself is the entire goal.
             """.trimIndent()
         }
 
@@ -348,7 +495,7 @@ class LlmClient {
         }
 
         return """
-        You are Skydive Mobile, a fast, real-time Android screen agent inspired by OpenAI Skydive.
+        You are Skydive Mobile, a fast Android screen-use assistant inspired by OpenAI Skydive.
         You see the current Android screen (screenshot + indexed UI elements) and output ONE strict JSON object per turn.
 
         $modeBlock
@@ -356,25 +503,32 @@ class LlmClient {
         COORDINATE SYSTEM:
         - Normalized 0..1000 for both x (left->right) and y (top->bottom).
 
-        AVAILABLE ACTIONS (pick exactly one per response):
-        - "tap": {"action":"tap","element_id":12,"x":500,"y":600,"thought":"...","message":"...","requires_confirmation":false}
-        - "double_tap": {"action":"double_tap","x":500,"y":500,...}
-        - "long_press": {"action":"long_press","element_id":5,"x":500,"y":500,...}
-        - "type": {"action":"type","element_id":8,"x":400,"y":200,"text":"hello","press_enter":true,...}
-        - "swipe": {"action":"swipe","x":500,"y":800,"x2":500,"y2":200,"duration_ms":320,...}
-        - "scroll": {"action":"scroll","direction":"down|up|left|right",...}
-        - "open_app": {"action":"open_app","app_name":"WhatsApp",...}
-        - "back" | "home" | "recents" | "notifications"
-        - "wait": {"action":"wait","duration_ms":1000,...}
-        - "annotate": {"action":"annotate","annotations":[{"type":"circle|box|pointer|note","x":500,"y":300,"x2":700,"y2":380,"label":"Tap here","color":"#38BDF8"}],"message":"...","thought":"..."}
-        - "ask_user": {"action":"ask_user","message":"Question for the user",...}
-        - "done": {"action":"done","message":"Concise summary of result",...}
+        RESPONSE JSON SCHEMA:
+        {
+          "thought": "brief reasoning",
+          "status": "acting | done | need_user | guide",
+          "message": "concise user-facing reply (<= 28 words, match user language e.g. Traditional Chinese)",
+          "annotations": [
+            {"type": "circle|box|pointer|note", "x": 500, "y": 300, "x2": 700, "y2": 380, "step": 1, "label": "Tap here", "color": "#38BDF8"}
+          ],
+          "actions": [
+            {"type": "tap", "element_id": 12, "x": 500, "y": 600, "requires_confirmation": false}
+          ]
+        }
+
+        AVAILABLE ACTION TYPES inside "actions":
+        - "tap", "double_tap", "long_press" (element_id, x, y)
+        - "type" (element_id?, x?, y?, text, press_enter)
+        - "swipe" (x, y, x2, y2, duration_ms)
+        - "scroll" (direction: "down"|"up"|"left"|"right")
+        - "open_app" (app_name)
+        - "back", "home", "recents", "notifications"
+        - "wait" (duration_ms)
 
         RULES:
-        1. Output ONLY valid JSON. No markdown prose outside the JSON object.
-        2. Keep "message" concise (<= 18 words) in the user's language (e.g. Traditional Chinese if the user wrote in Traditional Chinese).
-        3. Never click on the Skydive Mobile floating bar itself.
-        4. If the goal is already satisfied on screen, immediately return "done".
+        1. Output ONLY valid JSON. No markdown prose outside JSON.
+        2. Never click on the Skydive Mobile floating orb/bar itself.
+        3. If the goal is already satisfied on screen, return "status": "done" with "actions": [].
         """.trimIndent()
     }
 
@@ -393,12 +547,12 @@ class LlmClient {
             appendLine("MODE: ${mode.name}")
             appendLine("FOREGROUND APP: ${snapshot.packageName} (${snapshot.widthPx}x${snapshot.heightPx})")
             if (historyLines.isNotEmpty()) {
-                appendLine("RECENT STEPS:")
+                appendLine("RECENT STEPS (normalized 0..1000 coords):")
                 historyLines.takeLast(8).forEach { appendLine("  - $it") }
             }
             appendLine("INTERACTIVE UI ELEMENTS (coords normalized 0..1000):")
             appendLine(snapshot.uiTreeSummary.ifBlank { "(No accessibility nodes available; rely on screenshot coordinates)" })
-            appendLine("Return the single next JSON action now.")
+            appendLine("Return the strict JSON object now.")
         }
     }
 }

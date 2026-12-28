@@ -2,6 +2,8 @@ package com.skydive.mobile.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
@@ -42,6 +44,7 @@ class SkydiveAccessibilityService : AccessibilityService(), DeviceController {
         instance = this
         _isConnected.value = true
         SkydiveApp.instance.agentEngine.attachController(this)
+        SkydiveApp.instance.typlessEngine.attachController(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -69,6 +72,7 @@ class SkydiveAccessibilityService : AccessibilityService(), DeviceController {
         if (instance === this) instance = null
         _isConnected.value = false
         SkydiveApp.instance.agentEngine.attachController(null)
+        SkydiveApp.instance.typlessEngine.attachController(null)
         return super.onUnbind(intent)
     }
 
@@ -76,10 +80,15 @@ class SkydiveAccessibilityService : AccessibilityService(), DeviceController {
         if (instance === this) instance = null
         _isConnected.value = false
         SkydiveApp.instance.agentEngine.attachController(null)
+        SkydiveApp.instance.typlessEngine.attachController(null)
         super.onDestroy()
     }
 
     override fun isReady(): Boolean = _isConnected.value
+
+    override fun getForegroundAppPackage(): String {
+        return findTargetWindowRoot()?.packageName?.toString().orEmpty()
+    }
 
     override suspend fun showCursorMove(xNorm: Int, yNorm: Int, durationMs: Long, isTap: Boolean) {
         CursorAnimatorBridge.animateTo(xNorm, yNorm, durationMs, isTap)
@@ -450,6 +459,79 @@ class SkydiveAccessibilityService : AccessibilityService(), DeviceController {
             target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
         return ok
+    }
+
+    /**
+     * Typless lossless text insertion (UR FR-07):
+     * Inserts polished text right at the cursor (or replaces highlighted selection) via ACTION_PASTE
+     * while backing up and restoring the user's previous clipboard content.
+     * Falls back to ACTION_SET_TEXT append, or copies to clipboard if no editable box exists.
+     */
+    override suspend fun insertTextAtCursor(text: String, pressEnter: Boolean): Pair<Boolean, String> {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val root = findTargetWindowRoot()
+        val target = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: root?.let { findFirstEditable(it) }
+
+        if (target == null) {
+            withContext(Dispatchers.Main) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("Typless", text))
+            }
+            return false to "找不到輸入框，已複製到剪貼簿"
+        }
+
+        // 1. Try clipboard-preserving ACTION_PASTE so existing text and cursor position stay intact
+        val previousClip: ClipData? = withContext(Dispatchers.Main) {
+            runCatching { clipboard.primaryClip }.getOrNull()
+        }
+
+        val pasted = withContext(Dispatchers.Main) {
+            runCatching {
+                clipboard.setPrimaryClip(ClipData.newPlainText("Typless", text))
+                target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }.getOrDefault(false)
+        }
+
+        if (pasted) {
+            if (pressEnter) {
+                delay(120L)
+                withContext(Dispatchers.Main) {
+                    target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }
+            }
+            // Restore original clipboard cleanly after target app reads paste
+            delay(260L)
+            if (previousClip != null) {
+                withContext(Dispatchers.Main) {
+                    runCatching { clipboard.setPrimaryClip(previousClip) }
+                }
+            }
+            return true to "pasted"
+        }
+
+        // 2. Fallback: ACTION_SET_TEXT appending to existing content if any
+        val setOk = withContext(Dispatchers.Main) {
+            val existing = target.text?.toString().orEmpty()
+            val hint = target.hintText?.toString().orEmpty()
+            val cleanExisting = if (existing == hint) "" else existing
+            val merged = if (cleanExisting.isBlank()) text else "$cleanExisting$text"
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged)
+            }
+            val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (ok && pressEnter) {
+                target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }
+            ok
+        }
+
+        if (previousClip != null && setOk) {
+            withContext(Dispatchers.Main) {
+                runCatching { clipboard.setPrimaryClip(previousClip) }
+            }
+        }
+
+        return if (setOk) true to "set_text" else false to "無法寫入目標欄位（已複製到剪貼簿）"
     }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {

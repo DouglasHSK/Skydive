@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -32,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.skydive.mobile.accessibility.SkydiveAccessibilityService
+import com.skydive.mobile.data.RedactingLogger
 import com.skydive.mobile.overlay.SkydiveOverlayService
 import com.skydive.mobile.ui.ControlsTab
 import com.skydive.mobile.ui.HomeTab
@@ -41,6 +43,7 @@ import com.skydive.mobile.ui.SkyCyan
 import com.skydive.mobile.ui.SkySurface
 import com.skydive.mobile.ui.SkyTextMuted
 import com.skydive.mobile.ui.SkydiveTheme
+import com.skydive.mobile.ui.TyplessTab
 
 class MainActivity : ComponentActivity() {
 
@@ -62,7 +65,9 @@ class MainActivity : ComponentActivity() {
                 val app = SkydiveApp.instance
                 val settings by app.settingsStore.settings.collectAsState()
                 val agentState by app.agentEngine.uiState.collectAsState()
+                val typlessState by app.typlessEngine.state.collectAsState()
                 val usageSummary by app.usageTracker.summary.collectAsState()
+                val diagnosticLogs by RedactingLogger.lines.collectAsState()
                 val accessibilityConnected by SkydiveAccessibilityService.isConnected.collectAsState()
                 val overlayRunning by SkydiveOverlayService.isRunning.collectAsState()
 
@@ -82,15 +87,22 @@ class MainActivity : ComponentActivity() {
                             NavigationBarItem(
                                 selected = selectedTab == 1,
                                 onClick = { selectedTab = 1 },
-                                icon = { Icon(Icons.Default.Cloud, contentDescription = null) },
-                                label = { Text("Provider") },
+                                icon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                label = { Text("Typless") },
                                 colors = navColors()
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 2,
                                 onClick = { selectedTab = 2 },
+                                icon = { Icon(Icons.Default.Cloud, contentDescription = null) },
+                                label = { Text("Provider") },
+                                colors = navColors()
+                            )
+                            NavigationBarItem(
+                                selected = selectedTab == 3,
+                                onClick = { selectedTab = 3 },
                                 icon = { Icon(Icons.Default.Tune, contentDescription = null) },
-                                label = { Text("用量/控制") },
+                                label = { Text("設定/用量") },
                                 colors = navColors()
                             )
                         }
@@ -110,18 +122,20 @@ class MainActivity : ComponentActivity() {
                                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                                 },
                                 onOpenAppInfo = {
-                                    val intent = Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.parse("package:$packageName")
+                                    startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:$packageName")
+                                        )
                                     )
-                                    startActivity(intent)
                                 },
                                 onRequestOverlayPermission = {
-                                    val intent = Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:$packageName")
+                                    startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:$packageName")
+                                        )
                                     )
-                                    startActivity(intent)
                                 },
                                 onRequestMicPermission = {
                                     requestRuntimePermissions()
@@ -130,60 +144,74 @@ class MainActivity : ComponentActivity() {
                                     if (overlayRunning) {
                                         SkydiveOverlayService.stop(this@MainActivity)
                                     } else {
-                                        if (!Settings.canDrawOverlays(this@MainActivity)) {
-                                            Toast.makeText(
-                                                this@MainActivity,
-                                                "請先開啟懸浮視窗權限 (Draw over other apps)",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                            startActivity(
-                                                Intent(
-                                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                                    Uri.parse("package:$packageName")
-                                                )
-                                            )
-                                        } else {
-                                            requestNotificationIfNeeded()
+                                        ensureOverlayAndRun {
                                             SkydiveOverlayService.start(this@MainActivity)
                                         }
                                     }
                                 },
                                 onLaunchQuickGoal = { goal ->
-                                    if (!Settings.canDrawOverlays(this@MainActivity)) {
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "請先開啟懸浮視窗權限",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                        return@HomeTab
+                                    ensureOverlayAndRun {
+                                        if (!overlayRunning) {
+                                            SkydiveOverlayService.start(this@MainActivity)
+                                        }
+                                        moveTaskToBack(true)
+                                        app.agentEngine.startGoal(goal)
                                     }
-                                    if (!overlayRunning) {
-                                        requestNotificationIfNeeded()
-                                        SkydiveOverlayService.start(this@MainActivity)
-                                    }
-                                    moveTaskToBack(true)
-                                    app.agentEngine.startGoal(goal)
                                 },
                                 onStopAgent = {
                                     app.agentEngine.stop()
                                 },
-                                onSwitchToProviderTab = { selectedTab = 1 },
-                                onSwitchToControlsTab = { selectedTab = 2 }
+                                onSwitchToProviderTab = { selectedTab = 2 },
+                                onSwitchToControlsTab = { selectedTab = 3 },
+                                onSwitchToTyplessTab = { selectedTab = 1 }
                             )
 
-                            1 -> ProviderTab(
+                            1 -> TyplessTab(
+                                settings = settings,
+                                settingsStore = app.settingsStore,
+                                typlessState = typlessState,
+                                typlessEngine = app.typlessEngine,
+                                onStartFloatingTypless = {
+                                    if (!micGrantedState.value) {
+                                        requestRuntimePermissions()
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "請先允許麥克風權限",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        return@TyplessTab
+                                    }
+                                    ensureOverlayAndRun {
+                                        SkydiveOverlayService.startTypless(this@MainActivity)
+                                        moveTaskToBack(true)
+                                    }
+                                }
+                            )
+
+                            2 -> ProviderTab(
                                 settings = settings,
                                 settingsStore = app.settingsStore,
                                 usageTracker = app.usageTracker,
                                 llmClient = app.llmClient
                             )
 
-                            2 -> ControlsTab(
+                            3 -> ControlsTab(
                                 settings = settings,
                                 settingsStore = app.settingsStore,
                                 agentState = agentState,
                                 usageSummary = usageSummary,
-                                onResetUsage = { app.usageTracker.resetAll() }
+                                diagnosticLogs = diagnosticLogs,
+                                onResetUsage = { app.usageTracker.resetAll() },
+                                onClearLogs = { RedactingLogger.clear() },
+                                onTestTts = {
+                                    if (overlayRunning) {
+                                        SkydiveOverlayService.testTts(this@MainActivity)
+                                    } else {
+                                        ensureOverlayAndRun {
+                                            SkydiveOverlayService.testTts(this@MainActivity)
+                                        }
+                                    }
+                                }
                             )
                         }
                     }
@@ -195,6 +223,25 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissions()
+    }
+
+    private fun ensureOverlayAndRun(block: () -> Unit) {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this,
+                "請先開啟懸浮視窗權限 (Draw over other apps)",
+                Toast.LENGTH_SHORT
+            ).show()
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+            )
+            return
+        }
+        requestNotificationIfNeeded()
+        block()
     }
 
     private fun refreshPermissions() {

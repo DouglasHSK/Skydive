@@ -16,7 +16,8 @@ data class TokenUsage(
     val inputTokens: Long = 0L,
     val cachedInputTokens: Long = 0L,
     val outputTokens: Long = 0L,
-    val providerReportedCostUsd: Double? = null
+    val providerReportedCostUsd: Double? = null,
+    val isEstimated: Boolean = false
 ) {
     val totalTokens: Long get() = inputTokens + outputTokens
     val uncachedInputTokens: Long get() = (inputTokens - cachedInputTokens).coerceAtLeast(0L)
@@ -69,6 +70,20 @@ object ModelPricingCatalog {
     const val USD_TO_HKD = 7.78
 
     /**
+     * Fallback token estimator when a provider omits the `usage` object (FR-11).
+     */
+    fun estimateFallbackUsage(promptText: String, replyText: String, hasImage: Boolean): TokenUsage {
+        val textIn = (promptText.length / 3L).coerceAtLeast(32L)
+        val imgIn = if (hasImage) 768L else 0L
+        val out = (replyText.length / 3L).coerceAtLeast(16L)
+        return TokenUsage(
+            inputTokens = textIn + imgIn,
+            outputTokens = out,
+            isEstimated = true
+        )
+    }
+
+    /**
      * DeepSeek peak hours: Mon-Fri 01:00-04:00 & 06:00-10:00 UTC.
      * All other hours and weekends are Off-Peak (50% off).
      */
@@ -100,8 +115,8 @@ object ModelPricingCatalog {
         val m = model.trim().lowercase()
 
         // Local Ollama / LAN servers default to $0
-        if (provider == ProviderPreset.CUSTOM) {
-            return ModelPricing(0.0, 0.0, 0.0, "Local / Custom (set custom price if billed)")
+        if (provider == ProviderPreset.OLLAMA || provider == ProviderPreset.CUSTOM) {
+            return ModelPricing(0.0, 0.0, 0.0, "Local / Custom (\$0 預設，可自訂)")
         }
 
         // DeepSeek official pricing (Peak vs Off-Peak)
@@ -121,6 +136,20 @@ object ModelPricingCatalog {
                 } else {
                     ModelPricing(0.15, 0.003, 0.60, "DeepSeek Off-Peak (50% off)")
                 }
+            }
+        }
+
+        // Groq
+        if (provider == ProviderPreset.GROQ || m.contains("llama-4")) {
+            return ModelPricing(0.11, 0.05, 0.34, "Groq Fast")
+        }
+
+        // Zhipu GLM
+        if (provider == ProviderPreset.ZHIPU || m.contains("glm")) {
+            return if (m.contains("flash")) {
+                ModelPricing(0.0, 0.0, 0.0, "Zhipu GLM-4V-Flash")
+            } else {
+                ModelPricing(0.70, 0.15, 0.70, "Zhipu GLM-4V-Plus")
             }
         }
 

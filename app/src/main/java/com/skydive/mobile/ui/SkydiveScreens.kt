@@ -1,5 +1,6 @@
 package com.skydive.mobile.ui
 
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,10 +25,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,6 +49,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +60,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -69,12 +75,18 @@ import com.skydive.mobile.data.ModelPricingCatalog
 import com.skydive.mobile.data.OperatingMode
 import com.skydive.mobile.data.PerceptionMode
 import com.skydive.mobile.data.ProviderPreset
+import com.skydive.mobile.data.RedactingLogger
 import com.skydive.mobile.data.SafetyPolicy
 import com.skydive.mobile.data.SettingsStore
 import com.skydive.mobile.data.SkydiveSettings
+import com.skydive.mobile.data.TyplessStyle
 import com.skydive.mobile.data.UsageSummary
 import com.skydive.mobile.data.UsageTracker
 import com.skydive.mobile.llm.LlmClient
+import com.skydive.mobile.overlay.TtsVoiceOption
+import com.skydive.mobile.overlay.VoiceController
+import com.skydive.mobile.typless.TyplessEngine
+import com.skydive.mobile.typless.TyplessUiState
 import kotlinx.coroutines.launch
 
 @Composable
@@ -94,7 +106,8 @@ fun HomeTab(
     onLaunchQuickGoal: (String) -> Unit,
     onStopAgent: () -> Unit,
     onSwitchToProviderTab: () -> Unit,
-    onSwitchToControlsTab: () -> Unit
+    onSwitchToControlsTab: () -> Unit,
+    onSwitchToTyplessTab: () -> Unit
 ) {
     var quickPrompt by remember { mutableStateOf("") }
     val scroll = rememberScrollState()
@@ -137,34 +150,35 @@ fun HomeTab(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "Skydive Mobile",
-                                fontSize = 21.sp,
+                                text = "SkyDive & Typless",
+                                fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = SkyTextPrimary
                             )
                         }
+                        val badgeColor = when (settings.operatingMode) {
+                            OperatingMode.GUIDE -> SkyPurple
+                            OperatingMode.ASK -> SkyGreen
+                            OperatingMode.ACT -> SkyCyan
+                        }
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    if (settings.operatingMode == OperatingMode.GUIDE)
-                                        SkyPurple.copy(alpha = 0.22f)
-                                    else SkyCyan.copy(alpha = 0.22f)
-                                )
+                                .background(badgeColor.copy(alpha = 0.22f))
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Text(
                                 text = "${settings.operatingMode.label} · ${settings.operatingMode.zhLabel}",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (settings.operatingMode == OperatingMode.GUIDE) SkyPurple else SkyCyan
+                                color = badgeColor
                             )
                         }
                     }
 
                     Text(
-                        text = "語音或文字即時操控 Android 畫面，支援畫面引導標註與多 AI Provider。",
-                        fontSize = 13.sp,
+                        text = "懸浮動畫音波圓球：點一下＝SkyDive 語音操控 · 長按＝✍ Typless 語音打字 · 雙擊＝展開控制列",
+                        fontSize = 12.sp,
                         color = SkyTextMuted
                     )
 
@@ -185,13 +199,17 @@ fun HomeTab(
                                 fontWeight = FontWeight.Medium,
                                 color = SkyTextPrimary
                             )
+                            val missingKey = settings.apiKey.isBlank() && settings.provider.requiresApiKey
+                            val fastHint = if (settings.provider == ProviderPreset.DEEPSEEK && settings.disableThinking) {
+                                " · ⚡極速去思考"
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = if (settings.apiKey.isBlank() && settings.provider != ProviderPreset.CUSTOM)
-                                    "⚠ 尚未設定 API Key（點擊設定）"
-                                else "API 已設定 · ${settings.perceptionMode.zhLabel}",
+                                text = if (missingKey) "⚠ 尚未設定 API Key（點擊設定）"
+                                else "API 就緒 · ${settings.perceptionMode.zhLabel}$fastHint",
                                 fontSize = 11.5.sp,
-                                color = if (settings.apiKey.isBlank() && settings.provider != ProviderPreset.CUSTOM)
-                                    SkyAmber else SkyGreen
+                                color = if (missingKey) SkyAmber else SkyGreen
                             )
                         }
                         Icon(
@@ -221,7 +239,7 @@ fun HomeTab(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = if (overlayRunning) "關閉懸浮列" else "啟動 Skydive 懸浮列",
+                                text = if (overlayRunning) "關閉懸浮球/列" else "啟動 Skydive 懸浮球",
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -233,6 +251,14 @@ fun HomeTab(
                                 colors = ButtonDefaults.buttonColors(containerColor = SkyRed)
                             ) {
                                 Text("STOP", fontWeight = FontWeight.Bold, color = Color.White)
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onSwitchToTyplessTab,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, SkyGreen.copy(alpha = 0.7f))
+                            ) {
+                                Text("✍ 打字", fontWeight = FontWeight.Bold, color = SkyGreen)
                             }
                         }
                     }
@@ -295,7 +321,7 @@ fun HomeTab(
         SectionCard(title = "權限設定 (Setup Checklist)") {
             PermissionRow(
                 title = "1. 無障礙服務 (Accessibility)",
-                subtitle = "讀取螢幕畫面、執行點擊/輸入/滑動手勢",
+                subtitle = "讀取螢幕畫面、執行手勢及 Typless 游標貼上文字",
                 granted = accessibilityReady,
                 actionText = "開啟",
                 onClick = onRequestAccessibility
@@ -323,14 +349,14 @@ fun HomeTab(
             }
             PermissionRow(
                 title = "2. 懸浮視窗權限 (Overlay)",
-                subtitle = "顯示頂部 Skydive 控制列、游標動畫及引導標註",
+                subtitle = "顯示動畫音波圓球、右側提示氣泡、游標與 Guide 標註",
                 granted = overlayPermissionReady,
                 actionText = "授權",
                 onClick = onRequestOverlayPermission
             )
             PermissionRow(
-                title = "3. 麥克風權限 (Voice · 可選)",
-                subtitle = "支援廣東話 / 普通話 / 英文語音操控",
+                title = "3. 麥克風權限 (Voice & Typless)",
+                subtitle = "支援廣東話 / 普通話 / 英文語音操控及語音打字",
                 granted = micPermissionReady,
                 actionText = "授權",
                 onClick = onRequestMicPermission
@@ -343,7 +369,7 @@ fun HomeTab(
                 value = quickPrompt,
                 onValueChange = { quickPrompt = it },
                 modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("例如：打開設定並開啟深色模式", color = SkyTextMuted, fontSize = 13.sp) },
+                placeholder = { Text("例如：打開設定並開啟深色模式 / 幫我睇下呢頁講咩", color = SkyTextMuted, fontSize = 13.sp) },
                 singleLine = false,
                 maxLines = 3,
                 shape = RoundedCornerShape(14.dp),
@@ -353,7 +379,8 @@ fun HomeTab(
             val examples = listOf(
                 "打開設定並查看電量",
                 "打開 YouTube 搜尋 Lo-fi 音樂",
-                "圈出畫面上最重要的按鈕並解釋"
+                "圈出畫面上最重要的按鈕並解釋",
+                "幫我總結目前畫面重點"
             )
             Row(
                 modifier = Modifier
@@ -385,7 +412,7 @@ fun HomeTab(
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = SkyCyan, contentColor = Color(0xFF041421))
             ) {
-                Text("交給 Skydive 執行", fontWeight = FontWeight.Bold)
+                Text("交給 Skydive (${settings.operatingMode.zhLabel}) 執行", fontWeight = FontWeight.Bold)
             }
 
             Text(
@@ -393,6 +420,196 @@ fun HomeTab(
                 fontSize = 12.sp,
                 color = SkyTextMuted
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TyplessTab(
+    settings: SkydiveSettings,
+    settingsStore: SettingsStore,
+    typlessState: TyplessUiState,
+    typlessEngine: TyplessEngine,
+    onStartFloatingTypless: () -> Unit
+) {
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var sampleInput by remember {
+        mutableStateOf("呃即係聽日三點開會，唔係，改做後日四點同 DeepSeek 團隊傾新功能")
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scroll)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+            border = BorderStroke(1.dp, SkyGreen.copy(alpha = 0.45f))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(Color(0xFF082421), Color(0xFF0E2A38))
+                        )
+                    )
+                    .padding(16.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Edit, contentDescription = null, tint = SkyGreen, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Typless 智能語音打字",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = SkyTextPrimary
+                        )
+                    }
+                    Text(
+                        text = "在 WhatsApp、Gmail、備忘錄或任何 App 輸入框游標下，長按懸浮圓球（或點 ✍ / 通知快捷鍵）直接講廣東話或中英混合，自動去贅字、修正口誤、無損剪貼簿貼上文字。",
+                        fontSize = 12.5.sp,
+                        color = SkyTextMuted
+                    )
+                    Button(
+                        onClick = onStartFloatingTypless,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = SkyGreen, contentColor = Color(0xFF031A14))
+                    ) {
+                        Text("✍ 立即啟動懸浮 Typless 語音打字", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        SectionCard(title = "潤飾與輸出設定 (UR FR-07)") {
+            ToggleRow(
+                title = "AI 智能去贅字與修正口誤 (ai_polish)",
+                subtitle = "關閉則原文直出，零 LLM 延遲與零費用",
+                checked = settings.typlessAiPolish,
+                onCheckedChange = { c -> settingsStore.update { it.copy(typlessAiPolish = c) } }
+            )
+
+            Text("輸出風格 (Output Style)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = SkyTextPrimary)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                TyplessStyle.entries.forEach { st ->
+                    val selected = settings.typlessStyle == st
+                    FilterChip(
+                        selected = selected,
+                        onClick = { settingsStore.update { it.copy(typlessStyle = st) } },
+                        label = { Text(st.zhLabel, fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SkyGreen.copy(alpha = 0.25f),
+                            selectedLabelColor = SkyGreen,
+                            containerColor = SkySurfaceVariant,
+                            labelColor = SkyTextPrimary
+                        )
+                    )
+                }
+            }
+            Text(
+                text = settings.typlessStyle.description,
+                fontSize = 11.5.sp,
+                color = SkyTextMuted
+            )
+
+            ToggleRow(
+                title = "輸入完成後自動按 Enter 送出",
+                subtitle = "適合即時通訊或搜尋欄直接發送",
+                checked = settings.typlessPressEnterAfter,
+                onCheckedChange = { c -> settingsStore.update { it.copy(typlessPressEnterAfter = c) } }
+            )
+
+            ToggleRow(
+                title = "打完字後朗讀確認 (Typless TTS)",
+                subtitle = "獨立於 SkyDive 的朗讀開關",
+                checked = settings.speakTyplessReplies,
+                onCheckedChange = { c -> settingsStore.update { it.copy(speakTyplessReplies = c) } }
+            )
+
+            OutlinedTextField(
+                value = settings.typlessCustomDictionary,
+                onValueChange = { v -> settingsStore.update { it.copy(typlessCustomDictionary = v) } },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("個人專有名詞詞庫 (Custom Dictionary)") },
+                placeholder = { Text("以逗號分隔，例如：SkyDive, Typless, DeepSeek", fontSize = 12.sp) },
+                minLines = 2,
+                maxLines = 3,
+                shape = RoundedCornerShape(14.dp),
+                colors = skydiveFieldColors()
+            )
+        }
+
+        SectionCard(title = "潤飾效果測試 (Dry-Run Sandbox)") {
+            OutlinedTextField(
+                value = sampleInput,
+                onValueChange = { sampleInput = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("模擬口語原句") },
+                minLines = 2,
+                maxLines = 4,
+                shape = RoundedCornerShape(14.dp),
+                colors = skydiveFieldColors()
+            )
+            Button(
+                onClick = {
+                    scope.launch {
+                        typlessEngine.processTranscript(sampleInput, insertIntoScreen = false)
+                    }
+                },
+                enabled = !typlessState.isProcessing && sampleInput.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = SkyCyan, contentColor = Color(0xFF041421))
+            ) {
+                if (typlessState.isProcessing) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color(0xFF041421))
+                    Spacer(Modifier.width(8.dp))
+                    Text("AI 潤飾中…", fontWeight = FontWeight.Bold)
+                } else {
+                    Text("試用 Typless 潤飾", fontWeight = FontWeight.Bold)
+                }
+            }
+
+            if (typlessState.lastPolishedText.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SkySurfaceVariant)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "最近結果 (${typlessState.lastStatus})",
+                        fontSize = 11.5.sp,
+                        color = SkyGreen,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = typlessState.lastPolishedText,
+                        fontSize = 13.sp,
+                        color = SkyTextPrimary
+                    )
+                    if (typlessState.lastCostUsd > 0.0) {
+                        Text(
+                            text = "費用：${ModelPricingCatalog.formatUsd(typlessState.lastCostUsd)} (${ModelPricingCatalog.formatHkd(typlessState.lastCostUsd)})",
+                            fontSize = 11.sp,
+                            color = SkyTextMuted
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -440,7 +657,7 @@ fun ProviderTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        SectionCard(title = "選擇 AI Provider (預設 DeepSeek)") {
+        SectionCard(title = "12 組內建 AI Provider (UR FR-02)") {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -456,6 +673,7 @@ fun ProviderTab(
                         label = {
                             Text(
                                 preset.displayName,
+                                fontSize = 12.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
                             )
                         },
@@ -470,13 +688,13 @@ fun ProviderTab(
             }
 
             Text(
-                text = "DeepSeek 預設使用 deepseek-flash（DeepSeek V4.1 Flash 原生多模態視覺模型），亦支援 OpenRouter、OpenAI、Anthropic Claude、Google Gemini、SiliconFlow 或自訂 Ollama / vLLM。",
-                fontSize = 12.sp,
+                text = "預設 DeepSeek (`deepseek-flash`) 支援原生多模態視覺；亦內建 OpenAI、Gemini、OpenRouter、Qwen、Zhipu GLM、SiliconFlow、Groq、Anthropic、本地 Ollama 及 Custom。若模型拒絕圖片會自動降級純 UI 結構模式。",
+                fontSize = 11.5.sp,
                 color = SkyTextMuted
             )
         }
 
-        SectionCard(title = "API 連線設定") {
+        SectionCard(title = "API 連線與高速推理設定") {
             OutlinedTextField(
                 value = settings.apiKey,
                 onValueChange = { v -> settingsStore.update { it.copy(apiKey = v) } },
@@ -539,6 +757,26 @@ fun ProviderTab(
                 }
             }
 
+            if (settings.provider == ProviderPreset.DEEPSEEK) {
+                ToggleRow(
+                    title = "⚡ DeepSeek 極速去思考 (disable_thinking)",
+                    subtitle = "注入 thinking=disabled，提速 5–10 倍並大幅減少隱藏思考 Token 費用",
+                    checked = settings.disableThinking,
+                    onCheckedChange = { c -> settingsStore.update { it.copy(disableThinking = c) } }
+                )
+            }
+
+            Text("Max Output Tokens: ${settings.maxTokens}（截斷會自動倍增重試）", fontSize = 12.sp, color = SkyTextMuted)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(2048, 4096, 8192).forEach { tk ->
+                    FilterChip(
+                        selected = settings.maxTokens == tk,
+                        onClick = { settingsStore.update { it.copy(maxTokens = tk) } },
+                        label = { Text("$tk", fontSize = 12.sp) }
+                    )
+                }
+            }
+
             // Active Pricing Preview Box
             Box(
                 modifier = Modifier
@@ -562,7 +800,6 @@ fun ProviderTab(
                 }
             }
 
-            // Optional custom USD/1M rate override
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -597,7 +834,6 @@ fun ProviderTab(
                 )
             }
 
-            // Protocol & Perception Mode
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -698,9 +934,20 @@ fun ControlsTab(
     settingsStore: SettingsStore,
     agentState: AgentUiState,
     usageSummary: UsageSummary,
-    onResetUsage: () -> Unit
+    diagnosticLogs: List<String>,
+    onResetUsage: () -> Unit,
+    onClearLogs: () -> Unit,
+    onTestTts: () -> Unit
 ) {
+    val context: Context = LocalContext.current
     val scroll = rememberScrollState()
+    var availableVoices by remember { mutableStateOf<List<TtsVoiceOption>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        VoiceController.listRecommendedVoices(context) { voices ->
+            availableVoices = voices
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -752,7 +999,7 @@ fun ControlsTab(
 
             if (usageSummary.perModel.isEmpty()) {
                 Text(
-                    text = "尚未有 API 呼叫紀錄。執行任務或按「測試 API 連線」後即會自動統計 Token 與費用。",
+                    text = "尚未有 API 呼叫紀錄（涵蓋 SkyDive 與 Typless AI 潤飾）。",
                     fontSize = 12.sp,
                     color = SkyTextMuted
                 )
@@ -800,9 +1047,10 @@ fun ControlsTab(
             }
         }
 
-        SectionCard(title = "操作模式與速度 (Skydive Controls)") {
-            Text("模式 (Operating Mode)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // SkyDive Modes, Speed, Safety & Unlimited Max Steps
+        SectionCard(title = "操作模式與速度 (SkyDive Controls)") {
+            Text("三大操作模式 (Operating Mode)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OperatingMode.entries.forEach { m ->
                     FilterChip(
                         selected = settings.operatingMode == m,
@@ -834,15 +1082,51 @@ fun ControlsTab(
                 }
             }
 
-            Text("單次任務最大步數: ${settings.maxSteps}", fontSize = 12.5.sp, color = SkyTextMuted)
-            Slider(
-                value = settings.maxSteps.toFloat(),
-                onValueChange = { v -> settingsStore.update { it.copy(maxSteps = v.toInt()) } },
-                valueRange = 5f..40f
-            )
+            val stepText = if (settings.maxSteps == 0) "0（無限步數，直到完成或手動停止）" else "${settings.maxSteps} 步"
+            Text("單次任務最大步數：$stepText", fontSize = 12.5.sp, color = SkyTextMuted)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0 to "0 (無限)", 10 to "10步", 20 to "20步", 40 to "40步").forEach { (v, lbl) ->
+                    FilterChip(
+                        selected = settings.maxSteps == v,
+                        onClick = { settingsStore.update { it.copy(maxSteps = v) } },
+                        label = { Text(lbl, fontSize = 11.5.sp) }
+                    )
+                }
+            }
+            if (settings.maxSteps > 0) {
+                Slider(
+                    value = settings.maxSteps.toFloat().coerceIn(5f, 60f),
+                    onValueChange = { v -> settingsStore.update { it.copy(maxSteps = v.toInt()) } },
+                    valueRange = 5f..60f
+                )
+            }
         }
 
-        SectionCard(title = "語音與緊急停止 (Voice & Takeover)") {
+        // Floating Orb Auto-Collapse Settings (UR FR-09)
+        SectionCard(title = "浮動音波圓球設定 (Floating Orb)") {
+            ToggleRow(
+                title = "送出指令／開始語音時自動縮細成圓球",
+                subtitle = "避免主指令列遮擋正在操作的 App 畫面",
+                checked = settings.orbCollapseOnExecute,
+                onCheckedChange = { c -> settingsStore.update { it.copy(orbCollapseOnExecute = c) } }
+            )
+            ToggleRow(
+                title = "閒置自動縮細成圓球",
+                subtitle = "主指令列無操作達 ${settings.orbAutoCollapseSeconds} 秒後自動收合",
+                checked = settings.orbAutoCollapseEnabled,
+                onCheckedChange = { c -> settingsStore.update { it.copy(orbAutoCollapseEnabled = c) } }
+            )
+            if (settings.orbAutoCollapseEnabled) {
+                Slider(
+                    value = settings.orbAutoCollapseSeconds.toFloat(),
+                    onValueChange = { v -> settingsStore.update { it.copy(orbAutoCollapseSeconds = v.toInt().coerceIn(3, 60)) } },
+                    valueRange = 3f..60f
+                )
+            }
+        }
+
+        // Voice, Continuous Mic Timeout & Cantonese TTS (UR FR-06 + FR-08)
+        SectionCard(title = "語音、廣東話朗讀與急停 (Voice & TTS)") {
             val languages = listOf(
                 "zh-HK" to "廣東話 (HK)",
                 "zh-TW" to "繁體中文 (TW)",
@@ -869,11 +1153,6 @@ fun ControlsTab(
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = SkyTextPrimary
-            )
-            Text(
-                text = "開啟 🎤 後不會講完一次就關閉，會保持待機方便連續發令或中途叫停。",
-                fontSize = 11.5.sp,
-                color = SkyTextMuted
             )
             val presets = listOf(5 to "5秒", 10 to "10秒", 15 to "15秒", 30 to "30秒", 60 to "60秒", 0 to "手動關閉")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -902,11 +1181,54 @@ fun ControlsTab(
             }
 
             ToggleRow(
-                title = "語音播報回覆 (TTS)",
-                subtitle = "完成步驟或引導時讀出簡短語音提示",
+                title = "SkyDive 完成／回答時朗讀 (TTS)",
+                subtitle = "自動清理 Markdown 與網址後自然讀出",
                 checked = settings.speakReplies,
                 onCheckedChange = { c -> settingsStore.update { it.copy(speakReplies = c) } }
             )
+
+            Text(
+                text = "朗讀語速：${if (settings.ttsRatePercent >= 0) "+${settings.ttsRatePercent}%" else "${settings.ttsRatePercent}%"}",
+                fontSize = 12.sp,
+                color = SkyTextMuted
+            )
+            Slider(
+                value = settings.ttsRatePercent.toFloat(),
+                onValueChange = { v -> settingsStore.update { it.copy(ttsRatePercent = v.toInt().coerceIn(-25, 40)) } },
+                valueRange = -25f..40f
+            )
+
+            if (availableVoices.isNotEmpty()) {
+                Text("系統廣東話／中文 TTS 聲線 (留空自動選最佳粵語聲線)", fontSize = 12.sp, color = SkyTextMuted)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FilterChip(
+                        selected = settings.ttsVoiceName.isBlank(),
+                        onClick = { settingsStore.update { it.copy(ttsVoiceName = "") } },
+                        label = { Text("自動粵語優先", fontSize = 11.5.sp) }
+                    )
+                    availableVoices.take(6).forEach { v ->
+                        FilterChip(
+                            selected = settings.ttsVoiceName == v.name,
+                            onClick = { settingsStore.update { it.copy(ttsVoiceName = v.name) } },
+                            label = { Text(v.label, fontSize = 11.sp) }
+                        )
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onTestTts,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, SkyPurple)
+            ) {
+                Icon(Icons.Default.VolumeUp, contentDescription = null, tint = SkyPurple, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("試聽目前廣東話 TTS 聲線", fontSize = 12.sp, color = SkyPurple)
+            }
+
             ToggleRow(
                 title = "音量減鍵即時急停 (Kill Switch)",
                 subtitle = "執行時按一下音量減鍵立刻接管控制權",
@@ -967,6 +1289,40 @@ fun ControlsTab(
                         if (entry.thought.isNotBlank()) {
                             Text(entry.thought, fontSize = 11.sp, color = SkyTextMuted)
                         }
+                    }
+                }
+            }
+        }
+
+        // Redacted Diagnostic Log (UR FR-12)
+        SectionCard(
+            title = "診斷日誌 (自動遮罩密鑰)",
+            trailing = {
+                if (diagnosticLogs.isNotEmpty()) {
+                    TextButton(onClick = onClearLogs) {
+                        Text("清除", fontSize = 12.sp, color = SkyTextMuted)
+                    }
+                }
+            }
+        ) {
+            if (diagnosticLogs.isEmpty()) {
+                Text("暫無日誌。", fontSize = 12.sp, color = SkyTextMuted)
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF070B14))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    diagnosticLogs.takeLast(12).reversed().forEach { line ->
+                        Text(
+                            text = line,
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = SkyTextMuted
+                        )
                     }
                 }
             }

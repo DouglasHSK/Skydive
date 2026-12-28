@@ -17,13 +17,29 @@ import androidx.core.content.ContextCompat
 import java.util.Locale
 import kotlin.math.ceil
 
+enum class VoiceSessionMode {
+    SKYDIVE,
+    TYPLESS
+}
+
+data class TtsVoiceOption(
+    val name: String,
+    val label: String,
+    val localeTag: String
+)
+
 class VoiceController(
     private val context: Context,
     private val getLanguageTag: () -> String,
     private val getIdleTimeoutSeconds: () -> Int,
-    private val onPartialTranscript: (String) -> Unit,
-    private val onFinalTranscript: (String) -> Unit,
-    private val onSessionStateChanged: (active: Boolean, remainingSeconds: Int?) -> Unit,
+    private val getTtsRatePercent: () -> Int,
+    private val getTtsVoiceName: () -> String,
+    private val onPartialTranscript: (mode: VoiceSessionMode, text: String) -> Unit,
+    private val onFinalTranscript: (mode: VoiceSessionMode, text: String) -> Unit,
+    private val onSessionStateChanged: (active: Boolean, mode: VoiceSessionMode, remainingSeconds: Int?) -> Unit,
+    private val onSpeechActivityChanged: (speaking: Boolean) -> Unit,
+    private val onAudioLevel: (levelNorm: Float) -> Unit,
+    private val onTtsSpeakingChanged: (speaking: Boolean) -> Unit,
     private val onAutoClosed: () -> Unit,
     private val onError: (String) -> Unit
 ) {
@@ -34,6 +50,10 @@ class VoiceController(
 
     @Volatile
     var isSessionActive: Boolean = false
+        private set
+
+    @Volatile
+    var currentMode: VoiceSessionMode = VoiceSessionMode.SKYDIVE
         private set
 
     private var isAgentRunning = false
@@ -70,7 +90,7 @@ class VoiceController(
                 return
             }
 
-            onSessionStateChanged(true, remaining)
+            onSessionStateChanged(true, currentMode, remaining)
             mainHandler.postDelayed(this, 500L)
         }
     }
@@ -83,7 +103,7 @@ class VoiceController(
                     override fun onStart(utteranceId: String?) {
                         mainHandler.post {
                             isTtsSpeaking = true
-                            // Pause recognition briefly so Skydive does not transcribe its own TTS
+                            onTtsSpeakingChanged(true)
                             destroyRecognizerOnly()
                         }
                     }
@@ -105,12 +125,7 @@ class VoiceController(
         }
     }
 
-    /**
-     * Starts a continuous Skydive voice session. It stays armed across multiple commands
-     * and only shuts off automatically after [getIdleTimeoutSeconds] of silence once
-     * task execution finishes (or stays on until manually stopped if timeout == 0).
-     */
-    fun startSession() {
+    fun startSession(mode: VoiceSessionMode = VoiceSessionMode.SKYDIVE) {
         mainHandler.post {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED
@@ -124,6 +139,7 @@ class VoiceController(
                 return@post
             }
 
+            currentMode = mode
             consecutiveFatalErrors = 0
             isSessionActive = true
             isUserSpeaking = false
@@ -131,7 +147,8 @@ class VoiceController(
 
             val timeoutSec = getIdleTimeoutSeconds()
             val initialRemaining = if (timeoutSec > 0 && !isAgentRunning) timeoutSec else null
-            onSessionStateChanged(true, initialRemaining)
+            onSessionStateChanged(true, currentMode, initialRemaining)
+            onSpeechActivityChanged(false)
 
             mainHandler.removeCallbacks(countdownTicker)
             mainHandler.postDelayed(countdownTicker, 500L)
@@ -142,11 +159,6 @@ class VoiceController(
         }
     }
 
-    /**
-     * Updates whether the Skydive agent is actively executing a task.
-     * While running, the idle auto-off timer is paused so live voice steering/stop works.
-     * The moment execution finishes, the idle countdown resets to the full configured seconds.
-     */
     fun setAgentRunning(running: Boolean) {
         mainHandler.post {
             val wasRunning = isAgentRunning
@@ -154,7 +166,6 @@ class VoiceController(
             if (isSessionActive) {
                 val now = SystemClock.elapsedRealtime()
                 if (running || wasRunning) {
-                    // Reset idle base both while running and right when execution finishes
                     idleBaseElapsedMs = now
                 }
                 val timeoutSec = getIdleTimeoutSeconds()
@@ -164,7 +175,7 @@ class VoiceController(
                     idleBaseElapsedMs = idleBaseElapsedMs,
                     isPaused = isAgentRunning || isUserSpeaking || isTtsSpeaking
                 )
-                onSessionStateChanged(true, rem)
+                onSessionStateChanged(true, currentMode, rem)
             }
         }
     }
@@ -175,6 +186,7 @@ class VoiceController(
 
     private fun resumeAfterTts() {
         isTtsSpeaking = false
+        onTtsSpeakingChanged(false)
         if (isSessionActive) {
             idleBaseElapsedMs = SystemClock.elapsedRealtime()
             scheduleNextPass(250L)
@@ -196,6 +208,8 @@ class VoiceController(
         speechRecognizer = recognizer
 
         val languageTag = getLanguageTag()
+        val passMode = currentMode
+
         recognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 consecutiveFatalErrors = 0
@@ -204,18 +218,28 @@ class VoiceController(
             override fun onBeginningOfSpeech() {
                 isUserSpeaking = true
                 idleBaseElapsedMs = SystemClock.elapsedRealtime()
+                onSpeechActivityChanged(true)
             }
 
-            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onRmsChanged(rmsdB: Float) {
+                // Normalize Android rmsdB (~ -2..12 dB) into 0..1 for Orb waveform bars
+                val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                onAudioLevel(norm)
+            }
+
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
                 isUserSpeaking = false
                 idleBaseElapsedMs = SystemClock.elapsedRealtime()
+                onSpeechActivityChanged(false)
+                onAudioLevel(0f)
             }
 
             override fun onError(error: Int) {
                 isUserSpeaking = false
+                onSpeechActivityChanged(false)
+                onAudioLevel(0f)
                 if (!isSessionActive) return
 
                 val now = SystemClock.elapsedRealtime()
@@ -234,14 +258,9 @@ class VoiceController(
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-                    SpeechRecognizer.ERROR_CLIENT -> {
-                        // Normal silence window ended — seamlessly re-arm recognizer
-                        scheduleNextPass(260L)
-                    }
+                    SpeechRecognizer.ERROR_CLIENT -> scheduleNextPass(260L)
 
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
-                        scheduleNextPass(600L)
-                    }
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> scheduleNextPass(600L)
 
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                         stopSessionInternal(autoClosed = false)
@@ -262,6 +281,8 @@ class VoiceController(
 
             override fun onResults(results: Bundle?) {
                 isUserSpeaking = false
+                onSpeechActivityChanged(false)
+                onAudioLevel(0f)
                 if (!isSessionActive) return
 
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -269,10 +290,10 @@ class VoiceController(
                 if (!best.isNullOrEmpty()) {
                     idleBaseElapsedMs = SystemClock.elapsedRealtime()
                     consecutiveFatalErrors = 0
-                    onFinalTranscript(best)
+                    onFinalTranscript(passMode, best)
                 }
 
-                // Keep mic armed after executing a command!
+                // Stay armed across utterances until idle timeout or manual stop
                 if (isSessionActive && !isTtsSpeaking) {
                     scheduleNextPass(380L)
                 }
@@ -283,7 +304,7 @@ class VoiceController(
                 val partial = matches?.firstOrNull()?.trim()
                 if (!partial.isNullOrEmpty()) {
                     idleBaseElapsedMs = SystemClock.elapsedRealtime()
-                    onPartialTranscript(partial)
+                    onPartialTranscript(passMode, partial)
                 }
             }
 
@@ -296,8 +317,8 @@ class VoiceController(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L)
         }
 
         try {
@@ -333,18 +354,37 @@ class VoiceController(
         isUserSpeaking = false
         mainHandler.removeCallbacks(countdownTicker)
         destroyRecognizerOnly()
-        onSessionStateChanged(false, null)
+        onSpeechActivityChanged(false)
+        onAudioLevel(0f)
+        onSessionStateChanged(false, currentMode, null)
         if (wasActive && autoClosed) {
             onAutoClosed()
         }
     }
 
     fun speak(text: String, languageTag: String) {
-        if (!ttsReady || text.isBlank()) return
+        val clean = sanitizeForTts(text)
+        if (!ttsReady || clean.isBlank()) return
         mainHandler.post {
             runCatching {
-                tts?.language = Locale.forLanguageTag(languageTag)
-                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "skydive_tts")
+                val engine = tts ?: return@runCatching
+                val rate = (1.0f + getTtsRatePercent() / 100f).coerceIn(0.65f, 1.5f)
+                engine.setSpeechRate(rate)
+
+                val preferredName = getTtsVoiceName().trim()
+                val voices = runCatching { engine.voices }.getOrNull().orEmpty()
+                val chosenVoice = if (preferredName.isNotEmpty()) {
+                    voices.firstOrNull { it.name == preferredName }
+                } else {
+                    pickBestCantoneseOrLocaleVoice(voices, languageTag)
+                }
+
+                if (chosenVoice != null) {
+                    engine.voice = chosenVoice
+                } else {
+                    engine.language = Locale.forLanguageTag(languageTag)
+                }
+                engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "skydive_tts")
             }
         }
     }
@@ -368,10 +408,90 @@ class VoiceController(
     }
 
     companion object {
+        private val codeBlockRegex = Regex("```[\\s\\S]*?```")
+        private val inlineCodeRegex = Regex("`([^`]+)`")
+        private val mdLinkRegex = Regex("\\[([^\\]]+)]\\([^)]+\\)")
+        private val urlRegex = Regex("https?://\\S+")
+        private val mdSymbolsRegex = Regex("[*_#~>|]+")
+        private val multiSpaceRegex = Regex("\\s+")
+
         /**
-         * Pure helper for computing remaining idle seconds before auto-closing the mic.
-         * Returns null when auto-off is disabled (timeoutSeconds <= 0) or paused (agent executing / speaking).
+         * Strips Markdown, URLs, and code blocks so Cantonese/English TTS sounds natural (UR FR-08).
          */
+        fun sanitizeForTts(raw: String): String {
+            var s = raw
+            s = codeBlockRegex.replace(s, " ")
+            s = inlineCodeRegex.replace(s, "$1")
+            s = mdLinkRegex.replace(s, "$1")
+            s = urlRegex.replace(s, " ")
+            s = mdSymbolsRegex.replace(s, " ")
+            s = multiSpaceRegex.replace(s, " ").trim()
+            return s.take(260)
+        }
+
+        fun pickBestCantoneseOrLocaleVoice(
+            voices: Collection<android.speech.tts.Voice>,
+            languageTag: String
+        ): android.speech.tts.Voice? {
+            if (voices.isEmpty()) return null
+            val tagLower = languageTag.lowercase()
+            val matching = voices.filter { v ->
+                val vt = v.locale.toLanguageTag().lowercase()
+                when {
+                    tagLower.startsWith("zh-hk") || tagLower.startsWith("yue") ->
+                        vt.contains("hk") || vt.startsWith("yue")
+                    tagLower.startsWith("zh-tw") -> vt.contains("tw")
+                    tagLower.startsWith("zh-cn") -> vt.contains("cn")
+                    else -> vt.startsWith(tagLower.substringBefore('-'))
+                }
+            }
+            // Prefer high-quality / neural / local voices
+            return matching.sortedWith(
+                compareByDescending<android.speech.tts.Voice> { it.quality }
+                    .thenBy { it.latency }
+            ).firstOrNull()
+        }
+
+        fun listRecommendedVoices(context: Context, onReady: (List<TtsVoiceOption>) -> Unit) {
+            var tempTts: TextToSpeech? = null
+            tempTts = TextToSpeech(context) { status ->
+                val list = if (status == TextToSpeech.SUCCESS) {
+                    val voices = runCatching { tempTts?.voices }.getOrNull().orEmpty()
+                    voices
+                        .filter { v ->
+                            val t = v.locale.toLanguageTag().lowercase()
+                            t.contains("hk") || t.startsWith("yue") || t.contains("tw") ||
+                                t.contains("cn") || t.startsWith("en-us") || t.startsWith("en-gb")
+                        }
+                        .sortedWith(
+                            compareBy<android.speech.tts.Voice> { v ->
+                                val t = v.locale.toLanguageTag().lowercase()
+                                when {
+                                    t.contains("hk") || t.startsWith("yue") -> 0
+                                    t.contains("tw") -> 1
+                                    t.startsWith("en") -> 2
+                                    else -> 3
+                                }
+                            }.thenByDescending { it.quality }
+                        )
+                        .take(12)
+                        .map { v ->
+                            val tag = v.locale.toLanguageTag()
+                            val shortId = v.name.substringAfterLast('-').take(12)
+                            TtsVoiceOption(
+                                name = v.name,
+                                label = "$tag · $shortId",
+                                localeTag = tag
+                            )
+                        }
+                } else {
+                    emptyList()
+                }
+                onReady(list)
+                runCatching { tempTts?.shutdown() }
+            }
+        }
+
         fun computeRemainingSeconds(
             timeoutSeconds: Int,
             nowElapsedMs: Long,

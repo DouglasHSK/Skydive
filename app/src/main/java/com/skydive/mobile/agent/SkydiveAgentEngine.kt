@@ -1,7 +1,9 @@
 package com.skydive.mobile.agent
 
+import com.skydive.mobile.data.ModelPricingCatalog
 import com.skydive.mobile.data.OperatingMode
 import com.skydive.mobile.data.PerceptionMode
+import com.skydive.mobile.data.RedactingLogger
 import com.skydive.mobile.data.SettingsStore
 import com.skydive.mobile.data.TokenUsage
 import com.skydive.mobile.data.UsageTracker
@@ -23,18 +25,20 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Abstraction over Android Accessibility / Screen Capture & Overlay Cursor feedback
- * so the agent engine stays cleanly testable and decoupled from Android framework services.
+ * Abstraction over Android Accessibility / Screen Capture, Text Insertion & Overlay Cursor feedback.
  */
 interface DeviceController {
     fun isReady(): Boolean
+    fun getForegroundAppPackage(): String
     suspend fun captureScreen(includeScreenshot: Boolean): ScreenSnapshot?
     suspend fun showCursorMove(xNorm: Int, yNorm: Int, durationMs: Long, isTap: Boolean)
     suspend fun executeAction(action: AgentAction, snapshot: ScreenSnapshot): Pair<Boolean, String>
+    suspend fun insertTextAtCursor(text: String, pressEnter: Boolean): Pair<Boolean, String>
 }
 
 sealed class AgentEvent {
     data class Speak(val text: String) : AgentEvent()
+    data class Toast(val text: String) : AgentEvent()
     data class ShowAnnotations(val annotations: List<OverlayAnnotation>) : AgentEvent()
     data object ClearAnnotations : AgentEvent()
 }
@@ -71,31 +75,40 @@ class SkydiveAgentEngine(
         val cleanGoal = goal.trim()
         if (cleanGoal.isEmpty()) return
 
+        if (isStopCommand(cleanGoal)) {
+            stop()
+            return
+        }
+
         val settings = settingsStore.settings.value
-        if (settings.apiKey.isBlank() && settings.provider.name != "CUSTOM") {
+        if (settings.apiKey.isBlank() && settings.provider.requiresApiKey) {
+            val msg = "請先設定 ${settings.provider.displayName} API Key"
             _uiState.update {
                 it.copy(
                     phase = AgentPhase.ERROR,
-                    statusLine = "Please set your ${settings.provider.displayName} API key first",
+                    statusLine = msg,
                     lastError = "Missing API Key"
                 )
             }
+            _events.tryEmit(AgentEvent.Toast("⚠ $msg"))
             return
         }
 
         val controller = deviceController
         if (controller == null || !controller.isReady()) {
+            val msg = "請先開啟 Skydive 無障礙服務"
             _uiState.update {
                 it.copy(
                     phase = AgentPhase.ERROR,
-                    statusLine = "Enable Skydive Accessibility Service first",
+                    statusLine = msg,
                     lastError = "Accessibility service not connected"
                 )
             }
+            _events.tryEmit(AgentEvent.Toast("⚠ $msg"))
             return
         }
 
-        // If already running, steer the active session instead of tearing it down
+        // If already running, seamlessly steer the active session (UR FR-03)
         if (_uiState.value.isRunning) {
             steer(cleanGoal)
             return
@@ -104,15 +117,17 @@ class SkydiveAgentEngine(
         stopInternal(resetToIdle = false)
         usageTracker.startNewSession()
         _events.tryEmit(AgentEvent.ClearAnnotations)
+        RedactingLogger.log("Agent", "Start (${settings.operatingMode.name}): $cleanGoal")
 
         _uiState.value = AgentUiState(
             phase = AgentPhase.OBSERVING,
             currentGoal = cleanGoal,
-            statusLine = "Looking at screen…",
+            statusLine = "正在查看畫面…",
             stepCount = 0,
             maxSteps = settings.maxSteps,
             logs = emptyList()
         )
+        _events.tryEmit(AgentEvent.Toast("⚡ $cleanGoal"))
 
         activeJob = scope.launch {
             runLoop(cleanGoal, controller)
@@ -120,7 +135,7 @@ class SkydiveAgentEngine(
     }
 
     /**
-     * Skydive-style live steering: redirect the agent mid-task via voice or text.
+     * Skydive-style live steering: redirect the agent mid-task via voice or text (FR-03).
      */
     fun steer(newInstruction: String) {
         val text = newInstruction.trim()
@@ -130,9 +145,11 @@ class SkydiveAgentEngine(
             return
         }
         pendingSteering = text
+        RedactingLogger.log("Agent", "Steer: $text")
         _uiState.update {
-            it.copy(statusLine = "Steering: $text")
+            it.copy(statusLine = "↪ 改向：$text")
         }
+        _events.tryEmit(AgentEvent.Toast("↪ 插話改向：$text"))
     }
 
     fun approvePendingAction() {
@@ -149,7 +166,12 @@ class SkydiveAgentEngine(
     }
 
     fun stop() {
+        val wasRunning = _uiState.value.isRunning
         stopInternal(resetToIdle = true)
+        if (wasRunning) {
+            RedactingLogger.log("Agent", "Stopped by user")
+            _events.tryEmit(AgentEvent.Toast("⏹ 已停止，控制權交還給你"))
+        }
     }
 
     private fun stopInternal(resetToIdle: Boolean) {
@@ -162,7 +184,7 @@ class SkydiveAgentEngine(
             _uiState.update {
                 it.copy(
                     phase = AgentPhase.IDLE,
-                    statusLine = "Stopped — you have control",
+                    statusLine = "已停止 — 控制權已交還",
                     pendingApproval = null
                 )
             }
@@ -177,14 +199,17 @@ class SkydiveAgentEngine(
         try {
             while (scope.isActive) {
                 val settings = settingsStore.settings.value
-                if (step >= settings.maxSteps) {
+                // maxSteps == 0 means unlimited (UR FR-02)
+                if (settings.maxSteps > 0 && step >= settings.maxSteps) {
+                    val msg = "已達最大步數上限 (${settings.maxSteps})"
                     _uiState.update {
                         it.copy(
                             phase = AgentPhase.DONE,
-                            statusLine = "Reached step limit (${settings.maxSteps})",
+                            statusLine = msg,
                             pendingApproval = null
                         )
                     }
+                    _events.tryEmit(AgentEvent.Toast(msg))
                     return
                 }
                 step++
@@ -192,7 +217,7 @@ class SkydiveAgentEngine(
                 // Consume any mid-task steering instruction
                 val steering = pendingSteering?.also {
                     pendingSteering = null
-                    currentGoal = "$currentGoal (Updated: $it)"
+                    currentGoal = "$currentGoal (最新插話指令: $it)"
                 }
 
                 // 1. OBSERVE
@@ -201,56 +226,89 @@ class SkydiveAgentEngine(
                         phase = AgentPhase.OBSERVING,
                         stepCount = step,
                         maxSteps = settings.maxSteps,
-                        statusLine = "Step $step · Watching screen…"
+                        statusLine = "Step $step · 查看畫面…"
                     )
                 }
 
                 val includeScreenshot = settings.perceptionMode == PerceptionMode.VISION_AND_TREE
                 val snapshot = controller.captureScreen(includeScreenshot)
                 if (snapshot == null) {
+                    val msg = "無法擷取畫面 — 請檢查無障礙服務"
                     _uiState.update {
                         it.copy(
                             phase = AgentPhase.ERROR,
-                            statusLine = "Couldn't read screen — check Accessibility",
+                            statusLine = msg,
                             lastError = "Screen snapshot returned null"
                         )
                     }
+                    _events.tryEmit(AgentEvent.Toast("⚠ $msg"))
                     return
                 }
+
+                val shortApp = snapshot.packageName.substringAfterLast('.')
+                _uiState.update { it.copy(attachedAppName = shortApp) }
 
                 // 2. THINK
                 _uiState.update {
                     it.copy(
                         phase = AgentPhase.THINKING,
-                        statusLine = "Step $step · ${settings.provider.displayName} thinking…"
+                        statusLine = "Step $step · ${settings.provider.displayName} 思考中…"
                     )
                 }
 
-                val llmResp = llmClient.requestNextAction(
+                val llmResp = llmClient.requestNextTurn(
                     settings = settings,
                     goal = currentGoal,
                     historyLines = history,
                     snapshot = snapshot,
                     steeringNote = steering
                 )
-                val action = llmResp.action
+                val plan = llmResp.plan
                 val stepUsage = llmResp.usage
                 val stepCostUsd = usageTracker.recordCall(settings, stepUsage)
 
-                // Handle GUIDE mode or explicit annotations
-                if (action.type == ActionType.ANNOTATE || settings.operatingMode == OperatingMode.GUIDE) {
-                    val annotations = if (action.annotations.isNotEmpty()) {
-                        action.annotations
+                RedactingLogger.log(
+                    "Step$step",
+                    "status=${plan.status} actions=${plan.actions.size} tok=${stepUsage.totalTokens} ${ModelPricingCatalog.formatUsd(stepCostUsd)}"
+                )
+
+                // Handle ASK Mode (FR-03: answer screen question directly without touching screen)
+                if (settings.operatingMode == OperatingMode.ASK) {
+                    val answer = plan.message.ifBlank { "已完成畫面分析" }
+                    if (plan.annotations.isNotEmpty()) {
+                        _events.tryEmit(AgentEvent.ShowAnnotations(plan.annotations))
+                    }
+                    appendLog(step, "Ask", plan.thought, answer, true, stepUsage, stepCostUsd)
+                    _events.tryEmit(AgentEvent.Toast("💬 $answer"))
+                    if (settings.speakReplies) {
+                        _events.tryEmit(AgentEvent.Speak(answer))
+                    }
+                    _uiState.update {
+                        it.copy(
+                            phase = AgentPhase.DONE,
+                            statusLine = answer,
+                            activeAnnotations = plan.annotations,
+                            pendingApproval = null
+                        )
+                    }
+                    return
+                }
+
+                // Handle GUIDE Mode (FR-03: glass annotations only, never touch screen)
+                if (settings.operatingMode == OperatingMode.GUIDE || plan.status == "guide") {
+                    val annotations = if (plan.annotations.isNotEmpty()) {
+                        plan.annotations
                     } else {
-                        // Synthesize a pointer annotation if model returned tap coordinates in Guide mode
-                        val target = resolveCoordinates(action, snapshot)
+                        val firstAct = plan.actions.firstOrNull()
+                        val target = firstAct?.let { resolveCoordinates(it, snapshot) }
                         if (target != null) {
                             listOf(
                                 OverlayAnnotation(
                                     type = AnnotationType.CIRCLE,
                                     xNorm = target.first,
                                     yNorm = target.second,
-                                    label = action.message.ifBlank { "Tap here" }
+                                    label = plan.message.ifBlank { "點這裡" },
+                                    stepBadge = 1
                                 )
                             )
                         } else {
@@ -261,11 +319,12 @@ class SkydiveAgentEngine(
                     if (annotations.isNotEmpty()) {
                         _events.tryEmit(AgentEvent.ShowAnnotations(annotations))
                     }
-                    val caption = action.message.ifBlank { "Highlighted on screen" }
+                    val caption = plan.message.ifBlank { "已在畫面上標示位置" }
+                    appendLog(step, "Guide", plan.thought, caption, true, stepUsage, stepCostUsd)
+                    _events.tryEmit(AgentEvent.Toast("✨ $caption"))
                     if (settings.speakReplies && caption.isNotBlank()) {
                         _events.tryEmit(AgentEvent.Speak(caption))
                     }
-                    appendLog(step, "Guide", action.thought, caption, true, stepUsage, stepCostUsd)
                     _uiState.update {
                         it.copy(
                             phase = AgentPhase.GUIDING,
@@ -277,12 +336,20 @@ class SkydiveAgentEngine(
                     return
                 }
 
-                // Handle DONE / ASK_USER
-                if (action.type == ActionType.DONE || action.type == ActionType.ASK_USER) {
-                    val msg = action.message.ifBlank {
-                        if (action.type == ActionType.DONE) "Task complete" else "Waiting for your input"
+                // Filter executable actions
+                val executableActions = plan.actions.filter {
+                    it.type !in setOf(ActionType.DONE, ActionType.ASK_USER, ActionType.ANNOTATE)
+                }
+
+                if (executableActions.isEmpty() || plan.status == "need_user") {
+                    val msg = plan.message.ifBlank {
+                        if (plan.status == "need_user") "等待你的進一步指示" else "任務已完成"
                     }
-                    appendLog(step, action.type.wireName, action.thought, msg, true, stepUsage, stepCostUsd)
+                    if (plan.annotations.isNotEmpty()) {
+                        _events.tryEmit(AgentEvent.ShowAnnotations(plan.annotations))
+                    }
+                    appendLog(step, plan.status.ifBlank { "done" }, plan.thought, msg, true, stepUsage, stepCostUsd)
+                    _events.tryEmit(AgentEvent.Toast("✓ $msg"))
                     if (settings.speakReplies) {
                         _events.tryEmit(AgentEvent.Speak(msg))
                     }
@@ -296,96 +363,153 @@ class SkydiveAgentEngine(
                     return
                 }
 
-                // 3. SAFEGUARD REVIEW
-                val risk = SafetyGuard.evaluate(action, snapshot, settings.safetyPolicy)
-                val resolvedCoords = resolveCoordinates(action, snapshot)
-                if (risk.needsConfirmation) {
-                    val deferred = CompletableDeferred<Boolean>()
-                    approvalDeferred = deferred
+                // 3. EXECUTE ACTION BATCH (with SafetyGuard & Skydive animated cursor per action)
+                var launchedNewAppThisTurn = false
+                val batchSummaries = mutableListOf<String>()
 
-                    // Highlight the pending action target on overlay so user sees exactly what will be touched
-                    if (resolvedCoords != null) {
-                        _events.tryEmit(
-                            AgentEvent.ShowAnnotations(
-                                listOf(
-                                    OverlayAnnotation(
-                                        type = AnnotationType.CIRCLE,
-                                        xNorm = resolvedCoords.first,
-                                        yNorm = resolvedCoords.second,
-                                        label = risk.targetLabel,
-                                        colorHex = "#F59E0B"
+                for ((idx, action) in executableActions.withIndex()) {
+                    // Check if user steered mid-batch
+                    if (pendingSteering != null) break
+
+                    val risk = SafetyGuard.evaluate(action, snapshot, settings.safetyPolicy)
+                    val resolvedCoords = resolveCoordinates(action, snapshot)
+                    if (risk.needsConfirmation) {
+                        val deferred = CompletableDeferred<Boolean>()
+                        approvalDeferred = deferred
+
+                        if (resolvedCoords != null) {
+                            _events.tryEmit(
+                                AgentEvent.ShowAnnotations(
+                                    listOf(
+                                        OverlayAnnotation(
+                                            type = AnnotationType.CIRCLE,
+                                            xNorm = resolvedCoords.first,
+                                            yNorm = resolvedCoords.second,
+                                            label = risk.targetLabel,
+                                            colorHex = "#F59E0B"
+                                        )
                                     )
                                 )
                             )
-                        )
-                    }
+                        }
 
-                    _uiState.update {
-                        it.copy(
-                            phase = AgentPhase.AWAITING_APPROVAL,
-                            statusLine = "Review: ${risk.targetLabel}",
-                            pendingApproval = PendingApproval(
-                                action = action,
-                                reason = risk.reason,
-                                targetLabel = risk.targetLabel,
-                                xNorm = resolvedCoords?.first,
-                                yNorm = resolvedCoords?.second
-                            )
-                        )
-                    }
-
-                    val approved = deferred.await()
-                    approvalDeferred = null
-                    _events.tryEmit(AgentEvent.ClearAnnotations)
-                    _uiState.update { it.copy(pendingApproval = null) }
-
-                    if (!approved) {
-                        appendLog(step, "Rejected: ${risk.targetLabel}", action.thought, "Cancelled by user", false, stepUsage, stepCostUsd)
                         _uiState.update {
                             it.copy(
-                                phase = AgentPhase.IDLE,
-                                statusLine = "Action declined — stopped"
+                                phase = AgentPhase.AWAITING_APPROVAL,
+                                statusLine = "確認操作：${risk.targetLabel}",
+                                pendingApproval = PendingApproval(
+                                    action = action,
+                                    reason = risk.reason,
+                                    targetLabel = risk.targetLabel,
+                                    xNorm = resolvedCoords?.first,
+                                    yNorm = resolvedCoords?.second
+                                )
                             )
                         }
-                        return
+                        _events.tryEmit(AgentEvent.Toast("⚠ 請確認：${risk.targetLabel}"))
+
+                        val approved = deferred.await()
+                        approvalDeferred = null
+                        _events.tryEmit(AgentEvent.ClearAnnotations)
+                        _uiState.update { it.copy(pendingApproval = null) }
+
+                        if (!approved) {
+                            appendLog(
+                                step,
+                                "Rejected: ${risk.targetLabel}",
+                                plan.thought,
+                                "已由用戶取消",
+                                false,
+                                if (idx == 0) stepUsage else TokenUsage(),
+                                if (idx == 0) stepCostUsd else 0.0
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    phase = AgentPhase.IDLE,
+                                    statusLine = "已取消動作並停止"
+                                )
+                            }
+                            _events.tryEmit(AgentEvent.Toast("⏹ 已取消該操作"))
+                            return
+                        }
+                    }
+
+                    val statusMsg = action.message.ifBlank { plan.message.ifBlank { "${action.type.wireName}…" } }
+                    _uiState.update {
+                        it.copy(
+                            phase = AgentPhase.ACTING,
+                            statusLine = "Step $step · $statusMsg"
+                        )
+                    }
+
+                    if (resolvedCoords != null) {
+                        controller.showCursorMove(
+                            xNorm = resolvedCoords.first,
+                            yNorm = resolvedCoords.second,
+                            durationMs = settings.actionSpeed.cursorDurationMs,
+                            isTap = action.type in setOf(
+                                ActionType.TAP,
+                                ActionType.DOUBLE_TAP,
+                                ActionType.LONG_PRESS,
+                                ActionType.TYPE
+                            )
+                        )
+                    }
+
+                    val (ok, execDetail) = controller.executeAction(action, snapshot)
+                    if (action.type == ActionType.OPEN_APP && ok) {
+                        launchedNewAppThisTurn = true
+                    }
+
+                    // Strict normalized 0..1000 coordinate logging (UR Invariant #4)
+                    val normCoordTag = resolvedCoords?.let { " @(${it.first},${it.second})" } ?: ""
+                    val entryText = "${action.type.wireName}$normCoordTag: $execDetail"
+                    batchSummaries.add(entryText)
+                    history.add("Step $step -> $entryText (ok=$ok)")
+
+                    if (idx < executableActions.lastIndex) {
+                        delay(220L)
                     }
                 }
 
-                // 4. ACT (with Skydive animated cursor + configured ActionSpeed)
-                val statusMsg = action.message.ifBlank { "${action.type.wireName}…" }
-                _uiState.update {
-                    it.copy(
-                        phase = AgentPhase.ACTING,
-                        statusLine = "Step $step · $statusMsg"
-                    )
+                val combinedSummary = batchSummaries.joinToString(" → ")
+                val caption = plan.message.ifBlank { combinedSummary }
+                appendLog(step, combinedSummary, plan.thought, caption, true, stepUsage, stepCostUsd)
+
+                // Continuation Guard (UR FR-03): if we just launched an app, wait for it to open and continue
+                // even if the LLM mistakenly marked status == "done" on the launch turn!
+                if (launchedNewAppThisTurn) {
+                    _events.tryEmit(AgentEvent.Toast("🚀 等待目標 App 開啟…"))
+                    delay(950L)
+                    continue
                 }
 
-                if (resolvedCoords != null) {
-                    controller.showCursorMove(
-                        xNorm = resolvedCoords.first,
-                        yNorm = resolvedCoords.second,
-                        durationMs = settings.actionSpeed.cursorDurationMs,
-                        isTap = action.type in setOf(ActionType.TAP, ActionType.DOUBLE_TAP, ActionType.LONG_PRESS, ActionType.TYPE)
-                    )
+                // If LLM signaled done AFTER executing this final action batch, finish cleanly
+                if (plan.status == "done" && pendingSteering == null) {
+                    val doneMsg = plan.message.ifBlank { "任務已完成" }
+                    _events.tryEmit(AgentEvent.Toast("✓ $doneMsg"))
+                    if (settings.speakReplies) {
+                        _events.tryEmit(AgentEvent.Speak(doneMsg))
+                    }
+                    _uiState.update {
+                        it.copy(
+                            phase = AgentPhase.DONE,
+                            statusLine = doneMsg,
+                            pendingApproval = null
+                        )
+                    }
+                    return
                 }
 
-                val (ok, execDetail) = controller.executeAction(action, snapshot)
-                val summary = "${action.type.wireName}: $execDetail"
-                history.add("Step $step -> $summary (ok=$ok)")
-                appendLog(step, summary, action.thought, statusMsg, ok, stepUsage, stepCostUsd)
-
-                if (settings.speakReplies && action.message.isNotBlank()) {
-                    _events.tryEmit(AgentEvent.Speak(action.message))
-                }
-
-                // Pace according to user's Action Speed setting
                 delay(settings.actionSpeed.stepDelayMs)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            val errMsg = e.message ?: e.javaClass.simpleName
+            val errMsg = RedactingLogger.redact(e.message ?: e.javaClass.simpleName)
+            RedactingLogger.log("Error", errMsg)
             appendLog(step.coerceAtLeast(1), "Error", "", errMsg, false)
+            _events.tryEmit(AgentEvent.Toast("⚠ ${errMsg.take(65)}"))
             _uiState.update {
                 it.copy(
                     phase = AgentPhase.ERROR,
@@ -433,8 +557,15 @@ class SkydiveAgentEngine(
         return null
     }
 
-    private fun isStopCommand(text: String): Boolean {
-        val lower = text.trim().lowercase()
-        return lower in setOf("stop", "cancel", "abort", "停", "停止", "停低", "取消", "暫停")
+    companion object {
+        private val stopKeywords = setOf(
+            "stop", "cancel", "abort", "halt",
+            "停", "停止", "停低", "停手", "唔好郁", "咪郁", "收手", "取消", "暫停"
+        )
+
+        fun isStopCommand(text: String): Boolean {
+            val lower = text.trim().lowercase().trimEnd('!', '！', '。', '.')
+            return lower in stopKeywords
+        }
     }
 }

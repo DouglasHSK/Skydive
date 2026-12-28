@@ -5,6 +5,7 @@ import com.skydive.mobile.agent.SkydiveAgentEngine
 import com.skydive.mobile.data.SettingsStore
 import com.skydive.mobile.data.UsageTracker
 import com.skydive.mobile.llm.LlmClient
+import com.skydive.mobile.typless.TyplessEngine
 
 class SkydiveApp : Application() {
 
@@ -20,6 +21,9 @@ class SkydiveApp : Application() {
     lateinit var agentEngine: SkydiveAgentEngine
         private set
 
+    lateinit var typlessEngine: TyplessEngine
+        private set
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -27,6 +31,7 @@ class SkydiveApp : Application() {
         usageTracker = UsageTracker(this)
         llmClient = LlmClient()
         agentEngine = SkydiveAgentEngine(settingsStore, usageTracker, llmClient)
+        typlessEngine = TyplessEngine(settingsStore, usageTracker, llmClient)
     }
 
     companion object {

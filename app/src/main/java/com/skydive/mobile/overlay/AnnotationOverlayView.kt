@@ -155,6 +155,10 @@ class AnnotationOverlayView(context: Context) : View(context) {
             val y = ann.yNorm / 1000f * h
             val x2 = ann.x2Norm / 1000f * w
             val y2 = ann.y2Norm / 1000f * h
+            val displayLabel = buildString {
+                if (ann.stepBadge != null) append("${ann.stepBadge}. ")
+                append(ann.label)
+            }.trim()
 
             when (ann.type) {
                 AnnotationType.CIRCLE -> {
@@ -163,8 +167,8 @@ class AnnotationOverlayView(context: Context) : View(context) {
                     strokePaint.color = baseColor
                     canvas.drawCircle(x, y, radius, fillPaint)
                     canvas.drawCircle(x, y, radius, strokePaint)
-                    if (ann.label.isNotBlank()) {
-                        drawLabelPill(canvas, ann.label, x, (y - radius - 16f * density).coerceAtLeast(36f * density), baseColor)
+                    if (displayLabel.isNotBlank()) {
+                        drawLabelPill(canvas, displayLabel, x, (y - radius - 16f * density).coerceAtLeast(36f * density), baseColor)
                     }
                 }
 
@@ -178,20 +182,20 @@ class AnnotationOverlayView(context: Context) : View(context) {
                     strokePaint.color = baseColor
                     canvas.drawRoundRect(rect, 14f * density, 14f * density, fillPaint)
                     canvas.drawRoundRect(rect, 14f * density, 14f * density, strokePaint)
-                    if (ann.label.isNotBlank()) {
-                        drawLabelPill(canvas, ann.label, (left + right) / 2f, (top - 16f * density).coerceAtLeast(36f * density), baseColor)
+                    if (displayLabel.isNotBlank()) {
+                        drawLabelPill(canvas, displayLabel, (left + right) / 2f, (top - 16f * density).coerceAtLeast(36f * density), baseColor)
                     }
                 }
 
                 AnnotationType.POINTER -> {
                     drawCursorArrow(canvas, x, y, baseColor)
-                    if (ann.label.isNotBlank()) {
-                        drawLabelPill(canvas, ann.label, x + 28f * density, y + 36f * density, baseColor)
+                    if (displayLabel.isNotBlank()) {
+                        drawLabelPill(canvas, displayLabel, x + 28f * density, y + 36f * density, baseColor)
                     }
                 }
 
                 AnnotationType.NOTE -> {
-                    val text = ann.label.ifBlank { "Skydive Note" }
+                    val text = displayLabel.ifBlank { "Skydive Note" }
                     drawLabelPill(canvas, text, x, y, baseColor)
                 }
             }
