@@ -102,7 +102,15 @@ class AnnotationOverlayView(context: Context) : View(context) {
     }
 
     fun clearAnnotations() {
-        setAnnotations(emptyList())
+        mainHandler.post {
+            annotations = emptyList()
+            mainHandler.removeCallbacks(hideCursorRunnable)
+            moveAnimator?.cancel()
+            rippleAnimator?.cancel()
+            cursorVisible = false
+            rippleProgress = 1f
+            invalidate()
+        }
     }
 
     fun animateCursorTo(xNorm: Int, yNorm: Int, durationMs: Long, isTap: Boolean) {

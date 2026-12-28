@@ -23,7 +23,7 @@
 ## 📦 Download & Install / 下載與安裝
 
 - **最新預編譯 Release APK（已 R8 最佳化並通過 APK v2 簽章驗證，2.5 MB）**：
-  - [`dist/SkydiveMobile-v2.0.0.apk`](dist/SkydiveMobile-v2.0.0.apk)
+  - [`dist/SkydiveMobile-v2.0.1.apk`](dist/SkydiveMobile-v2.0.1.apk)
 - **系統需求**：Android 11+（API 30 以上）
 
 ### 快速上手
@@ -85,6 +85,7 @@ gradle assembleRelease
 
 ## 📋 Changelog / 版本紀錄
 
+- **v2.0.1** — 任務完成或停止後 1 秒自動清除畫面上所有標註（圓圈、方框、箭頭、字卡）與動畫游標，不再殘留阻擋畫面。
 - **v2.0.0** — 全面對齊 SkyDive & Typless UR：新增 **5 態雙色動畫音波懸浮圓球 + 提示氣泡 + 自動縮細**、完整 **Typless 智能語音打字**（4 種風格／詞庫／無損剪貼簿貼上）、**12 組 AI Provider + DeepSeek 極速去思考**、**`Ask` 畫面問答模式**、多動作批次、DSML/`<tool_call>`/`<think>` 解析、`open_app` 續行防護、`max_steps=0` 無限步數、視覺自動降級、廣東話 TTS 清理／語速／聲線試聽，以及自動遮罩密鑰診斷日誌。
 - **v1.3.0** — 滑走系統通知自動停止 Skydive 並關閉懸浮列；懸浮列新增 `🔊/🔇` TTS 開關圖示。
 - **v1.2.0** — 麥克風升級為持續待機模式，執行完成後依可設定秒數（5–120 秒或手動關閉）自動關麥。

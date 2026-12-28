@@ -60,6 +60,7 @@ class SkydiveAgentEngine(
     private var deviceController: DeviceController? = null
 
     private var activeJob: Job? = null
+    private var autoClearAnnotationsJob: Job? = null
     private var approvalDeferred: CompletableDeferred<Boolean>? = null
 
     @Volatile
@@ -115,6 +116,8 @@ class SkydiveAgentEngine(
         }
 
         stopInternal(resetToIdle = false)
+        autoClearAnnotationsJob?.cancel()
+        autoClearAnnotationsJob = null
         usageTracker.startNewSession()
         _events.tryEmit(AgentEvent.ClearAnnotations)
         RedactingLogger.log("Agent", "Start (${settings.operatingMode.name}): $cleanGoal")
@@ -161,13 +164,29 @@ class SkydiveAgentEngine(
     }
 
     fun clearAnnotations() {
+        autoClearAnnotationsJob?.cancel()
+        autoClearAnnotationsJob = null
         _uiState.update { it.copy(activeAnnotations = emptyList()) }
         _events.tryEmit(AgentEvent.ClearAnnotations)
+    }
+
+    /**
+     * Automatically clears all on-screen annotations and cursor 1 second after a task
+     * completes or is stopped so nothing lingers over the user's apps.
+     */
+    internal fun scheduleAutoClearAnnotations(delayMs: Long = AUTO_CLEAR_ANNOTATIONS_DELAY_MS) {
+        autoClearAnnotationsJob?.cancel()
+        autoClearAnnotationsJob = scope.launch {
+            delay(delayMs)
+            _uiState.update { it.copy(activeAnnotations = emptyList()) }
+            _events.tryEmit(AgentEvent.ClearAnnotations)
+        }
     }
 
     fun stop() {
         val wasRunning = _uiState.value.isRunning
         stopInternal(resetToIdle = true)
+        scheduleAutoClearAnnotations()
         if (wasRunning) {
             RedactingLogger.log("Agent", "Stopped by user")
             _events.tryEmit(AgentEvent.Toast("⏹ 已停止，控制權交還給你"))
@@ -357,6 +376,7 @@ class SkydiveAgentEngine(
                         it.copy(
                             phase = AgentPhase.DONE,
                             statusLine = msg,
+                            activeAnnotations = plan.annotations,
                             pendingApproval = null
                         )
                     }
@@ -518,6 +538,11 @@ class SkydiveAgentEngine(
                     pendingApproval = null
                 )
             }
+        } finally {
+            // Auto-clear all on-screen annotations & cursor 1s after task finishes or stops
+            if (!_uiState.value.isRunning) {
+                scheduleAutoClearAnnotations()
+            }
         }
     }
 
@@ -558,6 +583,8 @@ class SkydiveAgentEngine(
     }
 
     companion object {
+        const val AUTO_CLEAR_ANNOTATIONS_DELAY_MS = 1000L
+
         private val stopKeywords = setOf(
             "stop", "cancel", "abort", "halt",
             "停", "停止", "停低", "停手", "唔好郁", "咪郁", "收手", "取消", "暫停"

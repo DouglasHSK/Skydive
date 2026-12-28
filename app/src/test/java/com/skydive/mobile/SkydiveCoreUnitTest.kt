@@ -202,6 +202,7 @@ class SkydiveCoreUnitTest {
         assertTrue(cleanedTts.contains("完成"))
         assertTrue(cleanedTts.contains("呢度"))
 
+        assertEquals(1000L, SkydiveAgentEngine.AUTO_CLEAR_ANNOTATIONS_DELAY_MS)
         assertEquals(null, VoiceController.computeRemainingSeconds(15, 20_000L, 1_000L, isPaused = true))
         assertEquals(null, VoiceController.computeRemainingSeconds(0, 99_000L, 1_000L, isPaused = false))
         assertEquals(11, VoiceController.computeRemainingSeconds(15, 5_200L, 1_000L, isPaused = false))
